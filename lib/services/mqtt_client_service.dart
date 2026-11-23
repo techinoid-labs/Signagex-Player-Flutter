@@ -299,6 +299,13 @@ class MqttClientService {
     }
   }
 
+  /// Repeats the retained `online` status on the current connection.
+  void republishOnlineStatus() {
+    final code = _playerCode;
+    if (code == null || code.isEmpty || !isConnected) return;
+    _publishOnlineStatus(code);
+  }
+
   void _publishOnlineStatus(String playerCode) {
     try {
       final buffer = Uint8Buffer()
