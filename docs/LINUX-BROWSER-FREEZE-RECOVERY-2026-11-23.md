@@ -1,6 +1,6 @@
 # Linux browser responsiveness recovery
 
-Status: implemented locally; not committed, built for Linux, or deployed. Existing unrelated working-tree changes were preserved. The lab player remains on v95 with the app restart recovery performed earlier.
+Status: built and installed as pilot candidate v97 on d5c774 only. Full x64 CI, the live injected JavaScript freeze test, and the static-content check passed. The pilot campaign is running and unpaused. Production and staging feeds remain on v95/95. See [the pilot test report](LINUX-PILOT-v97-FREEZE-RECOVERY-2026-11-23.md) for build identity, timings, evidence and remaining validation. Existing unrelated working-tree changes were preserved.
 
 ## Incident
 
@@ -20,7 +20,7 @@ The new `BrowserRecoveryDiagnostics` writes structured startup, unsupported-prob
 
 Events go independently to the existing offline `linux_event_spool` and the rotating local `signagex_debug.log` (`BrowserRecovery` tag). Existing transport sends queued player logs when connected; the queue retains at most 100 total events across all subsystems, while the local logger retains an 8 MB file and one previous file. Transport flushing does not delete local diagnostic history. Disk or transport failures cannot block recovery or the other sink. Credentials, URL user information, query/fragment strings, arbitrary URL paths, page contents and console messages are not included. Browser probe nonces are also excluded.
 
-These additions are source changes only. The currently installed v95 pilot does not yet emit these new browser events; its existing service, CEF, helper and general player logs were used for the incident investigation. Live delivery and retention still need verification after the new pilot package is installed.
+The v97 pilot now emits these events. Local retention across an app restart and client queue draining were verified. The current CMS drops unknown metadata fields, so a compact context summary is also included in standard log text for backward compatibility. The user chose player-side checks only; server-side CMS receipt has not been independently confirmed.
 
 ## Scope and limitations
 
@@ -34,7 +34,7 @@ This detects missing JS/animation-frame/native-paint responses. It does not prov
 - Extended native page-gate/probe test compiled and passed with ASan/UBSan. Tests independent browser requests, bounded replacement, token validation, one-shot acknowledgement, and navigation/close cleanup.
 - `prepare.py` successfully generated overrides from the exact pinned upstream sources; source hash and patch anchor checks remain enforced.
 - Two existing CEF load-event packaging tests passed. `git diff --check` passed.
-- No Linux package build or real CEF fault-injection test has run for this change. A macOS syntax-check attempt against the dependency's bundled legacy CEF headers could not compile because those headers omit macOS platform types; it is not counted as build validation.
+- The x64 Linux package build, full CI checks and CI package-install verification passed for v97. Live fault injection verified automatic browser recreation restored responses before the bounded fault expired. A two-minute healthy static-page check passed without false recovery.
 
 ## Required lab acceptance before release
 
@@ -46,4 +46,4 @@ This detects missing JS/animation-frame/native-paint responses. It does not prov
 6. Activate a kiosk session and confirm background signage is not recovered while covered. Check off-hours and background/resume behavior.
 7. Verify diagnostic events reach the CMS, then soak overnight. If the original display freeze recurs while the probes still succeed, instrument the Flutter texture-consumption/presentation path and application-specific progress rather than treating the watchdog as a complete fix.
 
-The native header test is included in the existing CI page-frame-gate test target. No production release was performed.
+The native header test is included in the existing CI page-frame-gate test target. The completed pilot checks and still-unperformed GPU/presentation, ARM64, live kiosk and overnight checks are distinguished in the pilot report. No production release was performed.
