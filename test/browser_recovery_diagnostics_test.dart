@@ -71,6 +71,15 @@ void main() {
     expect(rows.first['details']['browser_generation'], 2);
     expect(rows.first['app_version'], isNotNull);
     expect(rows.first['process_id'], isNotNull);
+    for (final row in rows) {
+      final text = row['log'] as String;
+      expect(text.length, lessThanOrEqualTo(1000));
+      final summary = jsonDecode(text.split(' | BrowserRecovery ').last) as Map;
+      expect(summary['id'], row['event_id']);
+      expect(summary['incident'], row['details']['incident_id']);
+      expect(summary['content'], '5b2be802-be9e-4e71-91c7-101701cf8ddb');
+      expect(summary['stage'], 'native_paint');
+    }
     expect(stored.join(), isNot(contains('PRIVATE')));
     expect(jsonEncode(local), isNot(contains('PRIVATE')));
     final published = <String>[];

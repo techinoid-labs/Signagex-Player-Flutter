@@ -71,6 +71,28 @@ class BrowserRecoveryDiagnostics {
       if (monitoring != null) 'monitoring': monitoring,
     };
     if (recovered) _incident = null;
+    // Existing CMS versions retain ordinary log text but discard unknown
+    // incident/detail fields. Preserve a compact, bounded copy there too;
+    // the complete structured event remains in the rotating local log.
+    final transportSummary = jsonEncode({
+      'event': event,
+      'id': eventId,
+      if (details['incident_id'] != null) 'incident': details['incident_id'],
+      'build': const String.fromEnvironment('APP_BUILD_ID',
+          defaultValue: 'linux-config-dev'),
+      'pid': pid,
+      'browser': browserGeneration,
+      if (details['content_instance_id'] != null)
+        'content': details['content_instance_id'],
+      'stage': health['last_missed_stage'],
+      'missed':
+          health['last_recovery_missed_probes'] ?? health['missed_probes'],
+      'attempt': health['recovery_attempts'],
+      'script_ms': health['last_script_response_age_ms'],
+      'paint_ms': health['last_response_age_ms'],
+      if (monitoring != null) 'monitoring': monitoring,
+    });
+    final transportMessage = '$message | BrowserRecovery $transportSummary';
     final line = jsonEncode({
       'schema_version': 1,
       'event_id': eventId,
@@ -85,7 +107,7 @@ class BrowserRecoveryDiagnostics {
     // A failed transport/local disk write cannot prevent the other sink or
     // player recovery. Local rotation is bounded by the existing debug logger.
     await Future.wait([
-      Future<void>.sync(() => _queue(message, level, eventId, details))
+      Future<void>.sync(() => _queue(transportMessage, level, eventId, details))
           .catchError((_) {}),
       Future<void>.sync(() => _local(line)).catchError((_) {}),
     ]);
