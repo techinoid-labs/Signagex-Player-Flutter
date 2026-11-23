@@ -1,6 +1,6 @@
 # CapMetro Linux pilot v97 — freeze recovery verification
 
-Result: v97 installed on the approved pilot. Controlled freeze and static-content checks passed. Normal LumApps playback was restored. No production or staging release was published.
+Result at the end of pilot testing: v97 installed on the approved pilot. Controlled freeze and static-content checks passed. Normal LumApps playback was restored. The pilot-testing phase did not publish a release. Subsequent explicitly approved production publication, and a separate v98 update observed on the pilot, are recorded in [the production follow-up](LINUX-PRODUCTION-v97-2026-11-23.md).
 
 ## Build and deployment identity
 
@@ -60,6 +60,6 @@ Production stayed on v95 with SHA-256 `39d48d35b8d8d0f3e3280a563235ec413c241bd2e
 
 The pilot is suitable for continued normal campaign observation. Overnight stability testing has not been completed. Missing-paint-only/GPU/presentation faults, an ARM64 package, and live kiosk/payment-session guard behavior were not exercised on this player. A renderer that remains responsive while its own application logic stops advancing, or a fault after native texture publication, can still escape this watchdog.
 
-Production promotion remains pending. The production workflow requires a successful push build of the `linux` branch; this feature-branch artifact is not directly promotable by that workflow. Merge/rebuild and verify the resulting release artifact before fleet promotion.
+Production was held at the end of these pilot checks. The stricter promoter in the `linux` branch requires a successful push build of that branch. The existing operational promoter in the repository's `windows` ref subsequently published the exact tested v97 artifact after explicit user authorization; see the production follow-up for workflow provenance and the separate pilot update timeline.
 
 Private on-device backup/evidence: `/var/lib/signagex-player/pilot-browser-recovery-20261123/`. Verified packages are under the administrator's private `pilot-packages` directory. Local workspace evidence is under `output/incidents/`: `pilot-browser-v97-evidence.jsonl`, `pilot-v97-static-test.jsonl`, feed baseline/after JSON, and final screen captures. Images and raw runtime evidence were not committed to the source branch.

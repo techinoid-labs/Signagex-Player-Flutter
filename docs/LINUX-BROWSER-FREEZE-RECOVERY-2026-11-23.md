@@ -1,6 +1,6 @@
 # Linux browser responsiveness recovery
 
-Status: built and installed as pilot candidate v97 on d5c774 only. Full x64 CI, the live injected JavaScript freeze test, and the static-content check passed. The pilot campaign is running and unpaused. Production and staging feeds remain on v95/95. See [the pilot test report](LINUX-PILOT-v97-FREEZE-RECOVERY-2026-11-23.md) for build identity, timings, evidence and remaining validation. Existing unrelated working-tree changes were preserved.
+Status: v97 passed full x64 CI, the live injected JavaScript freeze test, and the static-content check, and was subsequently published to the production feed on explicit user approval. A separate, already-running managed update installed v98 on the pilot during that publication; the campaign remained unpaused and no device control commands were sent by the publication task. See [the pilot test report](LINUX-PILOT-v97-FREEZE-RECOVERY-2026-11-23.md) and [production follow-up](LINUX-PRODUCTION-v97-2026-11-23.md) for the distinct build identities and timeline. Existing unrelated working-tree changes were preserved.
 
 ## Incident
 
@@ -46,4 +46,4 @@ This detects missing JS/animation-frame/native-paint responses. It does not prov
 6. Activate a kiosk session and confirm background signage is not recovered while covered. Check off-hours and background/resume behavior.
 7. Verify diagnostic events reach the CMS, then soak overnight. If the original display freeze recurs while the probes still succeed, instrument the Flutter texture-consumption/presentation path and application-specific progress rather than treating the watchdog as a complete fix.
 
-The native header test is included in the existing CI page-frame-gate test target. The completed pilot checks and still-unperformed GPU/presentation, ARM64, live kiosk and overnight checks are distinguished in the pilot report. No production release was performed.
+The native header test is included in the existing CI page-frame-gate test target. The completed pilot checks and still-unperformed GPU/presentation, ARM64, live kiosk and overnight checks are distinguished in the pilot report. Immediate production publication was subsequently authorized and performed as recorded in the production follow-up.
