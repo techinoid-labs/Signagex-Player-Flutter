@@ -1690,6 +1690,10 @@ class MqttViewModel extends ChangeNotifier {
 
   static const Duration _watchdogInterval = Duration(seconds: 30);
 
+  /// How often a connected player repeats its retained `online` status.
+  static const Duration _presenceBeatInterval = Duration(minutes: 5);
+  DateTime _lastPresenceBeat = DateTime.now();
+
   void _startPresenceWatchdog() {
     _presenceWatchdog?.cancel();
     _lastWatchdogTick = DateTime.now();
@@ -1707,7 +1711,18 @@ class MqttViewModel extends ChangeNotifier {
       final wokeFromSleep = gap > _watchdogInterval * 2;
       final connected = _mqttClientService.isConnected;
 
-      if (!wokeFromSleep && connected) return;
+      if (!wokeFromSleep && connected) {
+        // Presence was published once per connect. If the CMS missed that
+        // one message (it was restarting, or the write failed) the screen
+        // showed offline for as long as the connection lasted: a Linux pilot
+        // sat "offline" for 31 hours while playing and connected. Repeating
+        // it lets the CMS heal on its own; it skips unchanged repeats cheaply.
+        if (now.difference(_lastPresenceBeat) >= _presenceBeatInterval) {
+          _lastPresenceBeat = now;
+          _mqttClientService.republishOnlineStatus();
+        }
+        return;
+      }
 
       // The recovery retry may already be mid-attempt. Rebuilding the
       // client underneath it would abort a connection that was about to
