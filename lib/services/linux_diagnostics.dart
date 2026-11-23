@@ -16,7 +16,8 @@ class LinuxDiagnostics {
       {String? incident,
       StackTrace? stack,
       int? blockedMilliseconds,
-      String? identity}) {
+      String? identity,
+      Map<String, Object?>? details}) {
     final completer = Completer<void>();
     _writes = _writes.catchError((_) {}).then((_) async {
       try {
@@ -45,6 +46,7 @@ class LinuxDiagnostics {
             'app_version': const String.fromEnvironment('APP_BUILD_ID',
                 defaultValue: 'linux-config-dev'),
             'process_id': pid,
+            if (details != null) 'details': details,
             if (stack != null)
               'stack_trace': stack
                   .toString()

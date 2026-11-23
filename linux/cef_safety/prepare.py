@@ -131,17 +131,48 @@ for parameters in ('functionName, arg1', 'functionName, jsonString, arg2',
 (output / "webview_app.cc").write_text(app)
 handler = texts["../common/webview_handler.cc"]
 handler = replace_once(handler, '#include "webview_handler.h"',
-    '#include "webview_handler.h"\n#include "page_frame_gate.h"\nstatic signagex::PageFrameGate signagex_page_frames;')
+    '#include "webview_handler.h"\n#include "page_frame_gate.h"\n#include "browser_paint_probe.h"\n'
+    'static signagex::PageFrameGate signagex_page_frames;\n'
+    'static signagex::BrowserPaintProbe signagex_paint_probes;')
 handler = replace_once(handler, '    CefBrowserSettings browser_settings ;',
     '    CefBrowserSettings browser_settings ;\n    browser_settings.background_color = 0xFF000000;')
 handler = replace_once(handler, '        browser_map_.emplace(browser->GetIdentifier(), browser_info());',
     '        signagex_page_frames.Begin(browser->GetIdentifier());\n        browser_map_.emplace(browser->GetIdentifier(), browser_info());')
 handler = replace_once(handler, '    if(onLoadStart){',
-    '    if (frame->IsMain()) signagex_page_frames.Begin(browser->GetIdentifier());\n    if(onLoadStart){')
+    '    if (frame->IsMain()) {\n'
+    '        signagex_page_frames.Begin(browser->GetIdentifier());\n'
+    '        signagex_paint_probes.Clear(browser->GetIdentifier());\n'
+    '    }\n    if(onLoadStart){')
 handler = replace_once(handler, 'void WebviewHandler::OnBeforeClose(CefRefPtr<CefBrowser> browser) {',
-    'void WebviewHandler::OnBeforeClose(CefRefPtr<CefBrowser> browser) {\n    signagex_page_frames.Close(browser->GetIdentifier());')
+    'void WebviewHandler::OnBeforeClose(CefRefPtr<CefBrowser> browser) {\n'
+    '    signagex_page_frames.Close(browser->GetIdentifier());\n'
+    '    signagex_paint_probes.Clear(browser->GetIdentifier());')
 handler = replace_once(handler, '    if (!browser->IsPopup() && onPaintCallback != nullptr) {',
     '    if (!browser->IsPopup() && signagex_page_frames.Ready(browser->GetIdentifier()) && onPaintCallback != nullptr) {')
+# The host injects a nonce through JavaScript. Only a subsequent native view
+# paint acknowledges it. Invalidate requests a frame even for static content;
+# no DOM mutation, screenshot comparison, URL or content leaves the browser.
+handler = replace_once(handler, '    if(onConsoleMessageEvent){', '''    const std::string probe_message = message.ToString();
+    const std::string probe_prefix = "signagex-browser-probe:";
+    if (probe_message.rfind(probe_prefix, 0) == 0 &&
+        signagex_paint_probes.Request(browser->GetIdentifier(),
+                                     probe_message.substr(probe_prefix.size()))) {
+        if (onConsoleMessageEvent) {
+            onConsoleMessageEvent(browser->GetIdentifier(), 0,
+                "signagex-browser-script:" + probe_message.substr(probe_prefix.size()), "", 0);
+        }
+        browser->GetHost()->Invalidate(PET_VIEW);
+        return true; // Internal health request, not a browser log entry.
+    }
+    if(onConsoleMessageEvent){''')
+handler = replace_once(handler, '        onPaintCallback(browser->GetIdentifier(), buffer, w, h);', '''        onPaintCallback(browser->GetIdentifier(), buffer, w, h);
+        if (type == PET_VIEW && buffer && w > 0 && h > 0) {
+            const auto token = signagex_paint_probes.Painted(browser->GetIdentifier());
+            if (!token.empty() && onConsoleMessageEvent) {
+                onConsoleMessageEvent(browser->GetIdentifier(), 0,
+                    "signagex-browser-painted:" + token, "", 0);
+            }
+        }''')
 
 handler = replace_once(handler, '''    // Allow Chrome to show the error page.''', '''    // Forward main-frame failures before Chrome replaces the document with
     // its own error page. No JavaScript bridge or document inspection needed.
@@ -165,6 +196,6 @@ handler = replace_once(handler, '''    if(onLoadEnd){
             ? "signagex-load-failed:" + std::to_string(httpStatusCode) : url);
     }''')
 (output / "webview_handler.cc").write_text(handler)
-for name in ("frame_store.h", "webview_cef_texture.h", "page_frame_gate.h"):
+for name in ("frame_store.h", "webview_cef_texture.h", "page_frame_gate.h", "browser_paint_probe.h"):
     shutil.copyfile(Path(__file__).parent / name, output / name)
 print("Prepared CEF-run platform-thread loop and lifetime-safe texture sources")

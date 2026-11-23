@@ -70,7 +70,7 @@ class LinuxPlugins extends ChangeNotifier {
         '<body style="margin:0;overflow:hidden">'
         '<iframe src="$src" style="border:0;width:1px;height:1px"></iframe>'
         '<script>var n=0;addEventListener("message",function(e){var d=e.data;'
-        'if(!d||d.source!=="signagex-plugin")return;n++;'
+        'if(e.source!==document.querySelector("iframe").contentWindow||!d||d.source!=="signagex-plugin")return;n++;'
         'document.title="sxp:"+n+":"+JSON.stringify({type:d.type,payload:d.payload});});'
         '</script></body></html>';
     return 'data:text/html;base64,${base64Encode(utf8.encode(html))}';
