@@ -2620,14 +2620,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
           widget.playerCampaigns,
         );
         if (linked?.zones != null && linked!.zones!.isNotEmpty) {
-          nestedMedia = MediaItem(
-            id: source.id,
-            settings: source.settings,
-            schedule: source.schedule,
-            mediaType: source.mediaType,
-            mediaUrl: source.mediaUrl,
-            zones: linked.zones,
-          );
+          nestedMedia = source.copyWith(zones: linked.zones);
         }
       }
       final zoneCount = nestedMedia.zones?.length ?? 0;

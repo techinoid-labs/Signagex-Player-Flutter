@@ -515,6 +515,26 @@ class MediaItem {
     this.dataFeed,
   });
 
+  /// A copy with other zones (or schedule), keeping every other field.
+  /// Rebuilding with the constructor dropped the newer fields (canvas,
+  /// item_id, ad rules, data feed) wherever compositions were merged in.
+  MediaItem copyWith({
+    List<CampaignZone>? zones,
+    Schedule? schedule,
+  }) =>
+      MediaItem(
+        settings: settings,
+        schedule: schedule ?? this.schedule,
+        mediaType: mediaType,
+        mediaUrl: mediaUrl,
+        zones: zones ?? this.zones,
+        canvas: canvas,
+        id: id,
+        itemId: itemId,
+        adScheduleRules: adScheduleRules,
+        dataFeed: dataFeed,
+      );
+
   /// Reads SignageX layout blob from media root or `settings.composition`.
   static Map<String, dynamic>? compositionMapFromJson(
     Map<String, dynamic> json,
@@ -2169,13 +2189,9 @@ MediaItem _mergeCompositionInMediaItem(
     final chosen =
         MediaItem._pickCompositionZones(result.zones, linked?.zones);
     if (chosen != null && chosen.isNotEmpty) {
-      result = MediaItem(
-        id: result.id,
-        settings: result.settings,
-        schedule: result.schedule ?? Schedule(alwaysPlay: true),
-        mediaType: result.mediaType,
-        mediaUrl: result.mediaUrl,
+      result = result.copyWith(
         zones: chosen,
+        schedule: result.schedule ?? Schedule(alwaysPlay: true),
       );
     }
     if (linkedId != null) {
@@ -2233,14 +2249,7 @@ MediaItem _mergeCompositionInMediaItem(
       depth: depth + 1,
     );
     if (mergedNested != nested) {
-      result = MediaItem(
-        id: result.id,
-        settings: result.settings,
-        schedule: result.schedule,
-        mediaType: result.mediaType,
-        mediaUrl: result.mediaUrl,
-        zones: mergedNested,
-      );
+      result = result.copyWith(zones: mergedNested);
     }
   }
   return result;
@@ -2336,6 +2345,11 @@ CampaignResponse normalizeCampaignResponse(
   // Extract compositions for linking (but don't add them as top-level campaigns)
   final extracted = <Campaign>[];
   _collectCompositionCampaignsFromJson(data, extracted);
+  // Only these, listed by the backend on their own, may be added to the
+  // rotation below. A composition found INSIDE a campaign zone or a playlist
+  // is part of that item and must only play there: it used to be added to
+  // the rotation as well, so it also played full screen between campaigns.
+  final declared = <Campaign>[];
 
   for (final key in [
     'compositions',
@@ -2348,7 +2362,9 @@ CampaignResponse normalizeCampaignResponse(
     if (list is List) {
       for (final item in list) {
         if (item is Map<String, dynamic> && _isCompositionCampaignMap(item)) {
-          extracted.add(Campaign.fromJson(item));
+          final declaredComposition = Campaign.fromJson(item);
+          extracted.add(declaredComposition);
+          declared.add(declaredComposition);
         }
       }
     }
@@ -2381,7 +2397,7 @@ CampaignResponse normalizeCampaignResponse(
   // the composition registry — add it to rotation if not already represented.
   final withStandalones = _appendMissingStandaloneCompositions(
     hydrated,
-    dedupedCompositions,
+    _dedupeCampaignsById(declared),
   );
 
   // Inject composition zones into composition media items
@@ -2454,13 +2470,9 @@ MediaItem resolveCompositionMediaItem(
       MediaItem._pickCompositionZones(media.zones, linked?.zones);
   if (zones == null || zones.isEmpty) return media;
 
-  return MediaItem(
-    id: media.id,
-    settings: media.settings,
-    schedule: media.schedule ?? Schedule(alwaysPlay: true),
-    mediaType: media.mediaType,
-    mediaUrl: media.mediaUrl,
+  return media.copyWith(
     zones: zones,
+    schedule: media.schedule ?? Schedule(alwaysPlay: true),
   );
 }
 
