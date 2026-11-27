@@ -792,20 +792,16 @@ class _CampaignViewState extends State<CampaignView> {
     final campaignWidth = zoneCanvas?.width?.toDouble() ?? deviceWidth;
     final campaignHeight = zoneCanvas?.height?.toDouble() ?? deviceHeight;
 
-    // A single uniform scale (the smaller of the two independent axis
-    // ratios) keeps every zone/shape's proportions correct -- matching the
-    // CMS exactly -- instead of stretching x and y independently, which
-    // distorts circles into ellipses and squares into rectangles whenever
-    // the campaign's designed resolution doesn't share the device's aspect
-    // ratio. Any leftover space is centered as letterbox/pillarbox bars.
-    final uniformScale = min(
-      deviceWidth / campaignWidth,
-      deviceHeight / campaignHeight,
-    );
-    final scaleX = uniformScale;
-    final scaleY = uniformScale;
-    final offsetX = (deviceWidth - campaignWidth * uniformScale) / 2;
-    final offsetY = (deviceHeight - campaignHeight * uniformScale) / 2;
+    // The layout is stretched to fill the screen, each axis on its own, as
+    // the Android and Linux players do: the content's owner matches the
+    // layout to the screen, and a mismatch must never leave bars. (A single
+    // uniform scale used to centre the layout with white bars around it.)
+    // Font sizes use the smaller axis so text never overflows its box.
+    final scaleX = deviceWidth / campaignWidth;
+    final scaleY = deviceHeight / campaignHeight;
+    final fontScale = min(scaleX, scaleY);
+    const offsetX = 0.0;
+    const offsetY = 0.0;
 
     print("Campaign resolution: ${campaignWidth}x${campaignHeight}");
     print("Device resolution: ${deviceWidth}x${deviceHeight}");
@@ -855,7 +851,7 @@ class _CampaignViewState extends State<CampaignView> {
               campaignSchedule: campaign.campaignSchedule,
               coordinateBaseWidth: campaignWidth,
               coordinateBaseHeight: campaignHeight,
-              fontScale: scaleY,
+              fontScale: fontScale,
             );
 
             return Positioned(
@@ -963,12 +959,10 @@ class InteractivityContentView extends StatelessWidget {
           );
     final campaignWidth = zoneCanvas?.width?.toDouble() ?? screenSize.width;
     final campaignHeight = zoneCanvas?.height?.toDouble() ?? screenSize.height;
-    final scale = min(
-      screenSize.width / campaignWidth,
-      screenSize.height / campaignHeight,
-    );
-    final offsetX = (screenSize.width - campaignWidth * scale) / 2;
-    final offsetY = (screenSize.height - campaignHeight * scale) / 2;
+    // Stretched to fill the screen, as CampaignView._buildZones does.
+    final scaleX = screenSize.width / campaignWidth;
+    final scaleY = screenSize.height / campaignHeight;
+    final fontScale = min(scaleX, scaleY);
     final playerCampaigns = <Campaign>[
       ...?mqttViewModel.campaignModel?.data?.playerCampaigns,
       campaign,
@@ -988,13 +982,13 @@ class InteractivityContentView extends StatelessWidget {
             campaignSchedule: campaign.campaignSchedule,
             coordinateBaseWidth: campaignWidth,
             coordinateBaseHeight: campaignHeight,
-            fontScale: scale,
+            fontScale: fontScale,
           );
           return Positioned(
-            left: (zone.x ?? 0) * scale + offsetX,
-            top: (zone.y ?? 0) * scale + offsetY,
-            width: (zone.width ?? 0) * scale,
-            height: (zone.height ?? 0) * scale,
+            left: (zone.x ?? 0) * scaleX,
+            top: (zone.y ?? 0) * scaleY,
+            width: (zone.width ?? 0) * scaleX,
+            height: (zone.height ?? 0) * scaleY,
             child: (zone.rotation == null || zone.rotation == 0)
                 ? zoneWidget
                 : Transform.rotate(
@@ -1356,21 +1350,14 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
             ? resH
             : (maxY > 0 ? maxY : constraints.maxHeight);
 
-        // Same reasoning as the top-level _buildZones: a single uniform
-        // scale keeps every nested zone/shape's proportions correct instead
-        // of stretching x and y independently, which distorts circles into
-        // ellipses etc. whenever the linked composition's own resolution
-        // doesn't share the parent zone box's aspect ratio.
-        final nestedUniformScale = min(
-          constraints.maxWidth / nestedCoordinateBaseWidth,
-          constraints.maxHeight / nestedCoordinateBaseHeight,
-        );
-        final scaleX = nestedUniformScale;
-        final scaleY = nestedUniformScale;
-        final nestedOffsetX =
-            (constraints.maxWidth - nestedCoordinateBaseWidth * nestedUniformScale) / 2;
-        final nestedOffsetY =
-            (constraints.maxHeight - nestedCoordinateBaseHeight * nestedUniformScale) / 2;
+        // Stretched to fill the zone, each axis on its own, as at the top
+        // level and on Android and Linux: a nested layout of another shape
+        // fills its zone instead of sitting between bars.
+        final scaleX = constraints.maxWidth / nestedCoordinateBaseWidth;
+        final scaleY = constraints.maxHeight / nestedCoordinateBaseHeight;
+        final fontScale = min(scaleX, scaleY);
+        const nestedOffsetX = 0.0;
+        const nestedOffsetY = 0.0;
 
         print("═══════════════════════════════════════════════════════════");
         print("Nested zones in zone ${widget.zoneId}:");
@@ -1412,7 +1399,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
                 campaignSchedule: widget.campaignSchedule,
                 coordinateBaseWidth: nestedCoordinateBaseWidth,
                 coordinateBaseHeight: nestedCoordinateBaseHeight,
-                fontScale: scaleY,
+                fontScale: fontScale,
               );
 
               return Positioned(

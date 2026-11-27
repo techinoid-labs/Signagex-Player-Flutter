@@ -196,14 +196,10 @@ class InteractivityController {
     if (screenWidth <= 0 || screenHeight <= 0) return;
     for (final it in _items) {
       if (!it.touchRegion || it.control.isEmpty) continue;
-      final scale = math.min(
-        screenWidth / it.resolutionWidth,
-        screenHeight / it.resolutionHeight,
-      );
-      final stageWidth = it.resolutionWidth * scale;
-      final stageHeight = it.resolutionHeight * scale;
-      final rx = (x - (screenWidth - stageWidth) / 2) / stageWidth;
-      final ry = (y - (screenHeight - stageHeight) / 2) / stageHeight;
+      // The trigger's design space is stretched over the whole screen, as the
+      // content is (and as on Android): each axis maps on its own, no bars.
+      final rx = x / screenWidth;
+      final ry = y / screenHeight;
       final hit = it.control.any((c) => _controlHit(c, it, rx, ry));
       if (hit) {
         _fire(it,
