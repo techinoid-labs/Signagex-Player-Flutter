@@ -90,6 +90,28 @@ Two bugs came out of it, both fixed:
 - **A composition inside a playlist or a campaign zone also played on its own.** It was added to the screen's main loop and shown full screen between campaigns. Now only compositions the backend lists separately are added; a nested one plays only where it was placed. **Linux has the same bug** (`_appendMissingStandaloneCompositions` in `compaign_model.dart` is given every composition found). That fix belongs on the Linux branch.
 - **Rebuilt items lost the newer fields.** Items rebuilt while compositions were merged in kept only their basic fields, dropping `canvas`, `item_id`, the ad rules and the feed binding. `MediaItem.copyWith` now keeps everything.
 
+### End-to-end run on a Windows PC (local backend and CMS, test tenant)
+
+**What passed:**
+- media types, every rule kind and device tags (same results as Android);
+- portrait and nested layouts;
+- CMS rotation while playing;
+- web apps, with the SDK welcome;
+- a nested campaign and a composition inside a playlist;
+- local API (5544, and 5757 on loopback) and Run now;
+- kiosk campaign;
+- Weather plugin values reaching the CMS;
+- `remove_campaign` without blanking;
+- unchanged re-sends without a restart;
+- proof of play stored for content reports.
+
+Three Windows bugs found and fixed in the run:
+- **Nested campaigns restarted every few seconds.** A zone restarted whenever its item list was a new object, and nested zones get a new list on every rebuild. Items are now compared by content. **Linux has the same bug** (`campaign_view.dart`, `oldWidget.mediaItems != widget.mediaItems`).
+- **Plugins couldn't start.** WebView2 refuses headless pages, and the failed attempt broke every later WebView (web apps, kiosk). Plugins now run in 1x1 WebViews that are never shown.
+- **Hard to check on a screen.** The SDK handshake and proof of play now log success, not only failures.
+
+Local test builds: `flutter build windows --release --dart-define=API_ORIGIN=http://localhost:3001 --dart-define=FRONTEND_ORIGIN=http://localhost:3000`. These settings are for local testing only; release builds never set them.
+
 ## Still different from Android
 
 - **Scaling:** Windows fits a layout with one even scale and bars. Android and Linux stretch it. Say if Windows should stretch too.
