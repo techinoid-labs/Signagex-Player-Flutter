@@ -42,6 +42,13 @@ import 'package:digital_signage/view_models/system_apply_settings_vm.dart';
 
 import '../data/api_repository/api_repository.dart';
 import '../services/kiosk_campaign.dart';
+import '../services/content_resend.dart';
+import '../services/content_pop.dart';
+import '../services/now_playing.dart';
+import '../services/on_demand_state.dart';
+import '../services/player_attributes.dart';
+import '../utils/ad_frequency.dart';
+import '../utils/restriction_rules.dart';
 import '../services/mqtt_client_service.dart';
 import '../utils/constants.dart';
 
@@ -239,6 +246,13 @@ class MqttViewModel extends ChangeNotifier {
     _mqttClientService.receivedMessageNotifier.addListener(_updateMessage);
     _mqttClientService.onMessageReceived = _handleIncomingMessage;
     _wireKioskCampaigns();
+    // Content proof of play (content reports): queued plays go out every
+    // 5 minutes and on every reconnect, under this screen's player code.
+    ContentProofOfPlay.instance.playerCode = () => _topic;
+    ContentProofOfPlay.instance.start();
+    unawaited(PlayerAttributes.instance.load());
+    unawaited(_restoreContentUpdateInterval());
+    unawaited(AdPlayCounter.instance.load());
 
     fetchAllInfo();
     _populateAppVersion();
@@ -3199,6 +3213,91 @@ EOF
   // call these, but they only record the value now. Interactivity is driven
   // from MqttProvider's one app-wide listener, straight into [interactivity],
   // so a tap or key that reaches two listeners can't fire a trigger twice.
+  /// A line in the CMS Events tab (player_logs). The backend's screen health
+  /// reads some of them (a frozen web page, see WBViewWidget).
+  void reportPlayerLog(String message, String type) {
+    if (topic.isEmpty) return;
+    _mqttClientService.publish(
+        topic,
+        jsonEncode({
+          'action': 'player_logs',
+          'log': message,
+          'type': type,
+          'date_time': DateTime.now().toIso8601String(),
+        }),
+        retain: false);
+  }
+
+  /// Last resort of the frozen web page watchdog.
+  Future<void> rebootForFrozenContent() => deviceSettings.rebootDeviceForWindows();
+
+  DateTime? _lastPlaybackRequestAt;
+
+  // Player Configuration -> Connectivity -> "Content update interval": the
+  // screen asks for its content again every so many seconds, a safety net
+  // for a push it missed (Android and Linux do the same). "realtime" (or no
+  // value) sends nothing. Windows ignored the setting.
+  static const _contentUpdateIntervalKey = 'content_update_interval_s';
+  int? _contentUpdateIntervalSeconds;
+  Timer? _contentSyncTimer;
+  DateTime _lastIntervalRequest = DateTime.now();
+
+  Future<void> _applyContentUpdateInterval(Object? value) async {
+    int? seconds;
+    if (value is Map) {
+      final raw = value['interval'];
+      if (raw != null && raw.toString() != 'realtime') {
+        final n = int.tryParse(raw.toString());
+        if (n != null && n >= 1 && n <= 86400) seconds = n;
+      }
+    }
+    _contentUpdateIntervalSeconds = seconds;
+    final prefs = await SharedPreferences.getInstance();
+    if (seconds == null) {
+      await prefs.remove(_contentUpdateIntervalKey);
+    } else {
+      await prefs.setInt(_contentUpdateIntervalKey, seconds);
+    }
+    _startContentSyncLoop();
+  }
+
+  Future<void> _restoreContentUpdateInterval() async {
+    final prefs = await SharedPreferences.getInstance();
+    _contentUpdateIntervalSeconds = prefs.getInt(_contentUpdateIntervalKey);
+    _startContentSyncLoop();
+  }
+
+  void _startContentSyncLoop() {
+    _contentSyncTimer?.cancel();
+    _contentSyncTimer = null;
+    if (_contentUpdateIntervalSeconds == null) return;
+    _lastIntervalRequest = DateTime.now();
+    _contentSyncTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      final seconds = _contentUpdateIntervalSeconds;
+      if (seconds == null) return;
+      if (DateTime.now().difference(_lastIntervalRequest).inSeconds < seconds) return;
+      _lastIntervalRequest = DateTime.now();
+      requestPlayback(reason: 'content update interval');
+    });
+  }
+
+  /// Asks the backend to re-send this screen's current content
+  /// (request_playback, as Linux and Android do). The backend answers at most
+  /// once a minute per screen, so requests closer together are not sent.
+  void requestPlayback({required String reason}) {
+    if (topic.isEmpty || !_mqttClientService.isConnected) return;
+    final now = DateTime.now();
+    final last = _lastPlaybackRequestAt;
+    if (last != null && now.difference(last) < const Duration(seconds: 60)) {
+      return;
+    }
+    _lastPlaybackRequestAt = now;
+    _debugLog('request_playback ($reason)');
+    _mqttClientService.publish(
+        topic, jsonEncode({'action': 'request_playback', 'sender': 'windows'}),
+        retain: false);
+  }
+
   void setTapPosition(double x, double y) {
     tapX = x;
     tapY = y;
@@ -3281,6 +3380,9 @@ EOF
   Future<void> _applySettingsMap(Map<String, dynamic>? settings) async {
     if (settings == null) return;
     _debugLog('applySettingsMap: ${jsonEncode(settings)}');
+    if (settings.containsKey('content_update_interval')) {
+      await _applyContentUpdateInterval(settings['content_update_interval']);
+    }
 
     // The Player Configuration form in the CMS submits mute_audio,
     // brightness, and volume together in a single settings payload -- these
@@ -3439,7 +3541,9 @@ EOF
 
     // Our own acknowledgement, echoed back because we subscribe to the topic
     // we publish it on.
-    if (jsonObj["action"] == "content_synced") return;
+    if (jsonObj["action"] == "content_synced" ||
+        jsonObj["action"] == "request_playback" ||
+        jsonObj["action"] == NowPlaying.action) return;
 
     final action = jsonObj["action"];
     try {
@@ -3579,6 +3683,23 @@ EOF
       return;
     }
 
+    // An unchanged re-send (the backend repeats a screen's content when it
+    // comes back online, or when asked with request_playback) is not a new
+    // publish: acknowledge it and keep playing. It used to restart playback
+    // and every zone from the first item, a visible blink on each reconnect.
+    // Android and Linux skip it the same way.
+    if ((jsonObj["action"] == "publish_playlist" ||
+            jsonObj["action"] == "publish_campaign") &&
+        (_state == MqttState.campaignScreen ||
+            _state == MqttState.playlistScreen)) {
+      final previous = (await SharedPreferences.getInstance()).getString('jsonObj');
+      if (previous != null && sameContent(previous, jsonObj)) {
+        _debugLog('${jsonObj["action"]} unchanged (re-send): playback continues');
+        _sendContentSynced(jsonObj);
+        return;
+      }
+    }
+
     if (jsonObj["action"] == "publish_playlist" ||
         jsonObj["action"] == "publish_campaign") {
       // Refresh tags / name / location before the restrictions attached to
@@ -3663,6 +3784,17 @@ EOF
           }));
     } else if (jsonObj["action"] == "action click") {
       print(" i am in action  click");
+    } else if (jsonObj["action"] == "update_player_attributes") {
+      // {code}/attrs (retained) and live changes from the CMS.
+      await PlayerAttributes.instance.load();
+      PlayerAttributes.instance.applyFromCms(jsonObj["data"]);
+    } else if (jsonObj["action"] == "play_on_demand") {
+      _playOnDemand(jsonObj);
+    } else if (jsonObj["action"] == "stop_on_demand") {
+      _stopOnDemand();
+    } else if (jsonObj["action"] == NowPlaying.requestAction) {
+      final last = _lastNowPlaying;
+      if (last != null) _publishNowPlaying(last, remember: false);
     } else if (jsonObj["action"] == "publish_playlist") {
       Map<String, dynamic> sendLog = {
         "action": "player_logs",
@@ -3873,39 +4005,27 @@ EOF
       final data = jsonObj["data"];
       final id = data is Map ? data["interactivity_id"]?.toString() : null;
       if (id != null && id.isNotEmpty) interactivity.runById(id);
-    } else if (jsonObj["action"] == "remove_playlist") {
-      debugPrint("remove playlist and update screen");
-      Map<String, dynamic> sendLog = {
-        "action": "player_logs",
-        "log": "Remove Playlist",
-        "name": "Player ${deviceInfo?["hardware_details"]["model"] ?? ""}",
-        "type": "info",
-        "date_time": DateTime.now().toIso8601String(),
-      };
-
-      _mqttClientService.publish(topic, jsonEncode(sendLog));
-      // W06: this used to only clear prefs and re-check pairing --
-      // _playListModel, storedJsonObj, and the rotation timer were left
-      // intact, so a paired response deliberately preserving an active
-      // playlist screen kept the removed playlist rendering, and it could
-      // even be restored from the in-memory payload on the next reconnect.
-      // Mirrors the targeted in-memory cancellation remove_campaign
-      // already does below.
-      _timer?.cancel();
-      _timer = null;
-      _currentIndex = 0;
-      _playListModel = null;
-      storedJsonObj = {};
-      _state = MqttState.noContent;
-      notifyListeners();
-
-      SharedPreferences prefs = await SharedPreferences.getInstance();
-      // Only the persisted content payload -- prefs.clear() wiped every
-      // other key too (app_environment, updater retry budget, pairing
-      // cache), none of which "remove this playlist" should touch.
-      await prefs.remove('jsonObj');
-
-      await _checkPairingStatus();
+    } else if (jsonObj["action"] == "remove_playlist" ||
+        jsonObj["action"] == "remove_campaign") {
+      // The backend sends remove_* when a screen leaves a group, right AFTER
+      // the publish_campaign that already carries what the screen should now
+      // show, and the CMS removes content with a fresh publish_campaign.
+      // Blanking here wiped that new content until the next check, so, as on
+      // Android, the push is only logged (and acknowledged, see
+      // _syncAckOnApply); asking the backend for the current list covers a
+      // removal whose publish this screen missed.
+      _mqttClientService.publish(
+          topic,
+          jsonEncode({
+            "action": "player_logs",
+            "log": jsonObj["action"] == "remove_playlist"
+                ? "Remove Playlist"
+                : "Remove Campaign",
+            "name": "Player ${deviceInfo?["hardware_details"]?["model"] ?? ""}",
+            "type": "info",
+            "date_time": DateTime.now().toIso8601String(),
+          }));
+      requestPlayback(reason: '${jsonObj["action"]}');
     } else if (jsonObj["action"] == "action_delete") {
       Map<String, dynamic> sendLog = {
         "action": "player_logs",
@@ -3920,46 +4040,12 @@ EOF
       // prefs.clear() alone left the campaign playing from memory and its
       // files on disk, so a re-paired screen came back showing it.
       await _wipeContent('action_delete');
+      // Unpaired: the old pairing's attribute values go with it.
+      PlayerAttributes.instance.clear();
       SharedPreferences prefs = await SharedPreferences.getInstance();
       prefs.clear();
       await _checkPairingStatus();
       await getStoredState();
-    } else if (jsonObj["action"] == "remove_campaign") {
-      debugPrint("remove playlist and update screen");
-      Map<String, dynamic> sendLog = {
-        "action": "player_logs",
-        "log": "Remove Campaign",
-        "name": "Player ${deviceInfo?["hardware_details"]?["model"] ?? ""}",
-        "type": "info",
-        "date_time": DateTime.now().toIso8601String(),
-      };
-
-      _mqttClientService.publish(topic, jsonEncode(sendLog));
-      // Actually stop what's playing. Previously this only cleared prefs and
-      // re-checked pairing, but the in-memory campaign/playlist kept rendering
-      // (a paired poll response deliberately preserves active content), so
-      // remove_campaign alone could leave content on screen. Mirror the
-      // empty-publish no-content path, and clear the restore payload so a later
-      // reconnect can't bring the removed content back.
-      _timerOfCampaign?.cancel();
-      _timerOfCampaign = null;
-      // Also cancel the playlist rotation timer. Its callback _updateIndex()
-      // force-unwraps _playListModel, so leaving it running after we null the
-      // model below would crash on the very next tick.
-      _timer?.cancel();
-      _timer = null;
-      _currentIndexOfCapmaign = 0;
-      _campaignModel = null;
-      _playListModel = null;
-      storedJsonObj = {};
-      _state = MqttState.noContent;
-      notifyListeners();
-
-      SharedPreferences prefs = await SharedPreferences.getInstance();
-      // W06: as with remove_playlist above -- only the persisted content
-      // payload, not every other key prefs.clear() used to wipe.
-      await prefs.remove('jsonObj');
-      await _checkPairingStatus();
     }
     notifyListeners();
   }
@@ -3980,7 +4066,75 @@ EOF
   // into view and played exactly like any other, which is what QA reported
   // as "Pause not working" (Unpublish was already handled separately by the
   // count==0 branch above).
-  bool _campaignIsPlayable(Campaign c) => c.isPaused != true;
+  bool _campaignIsPlayable(Campaign c) =>
+      c.isPaused != true && _onDemand.allows(c.campaignId, c.isOnDemand);
+
+  /// play_on_demand / stop_on_demand (see OnDemandState). Content published
+  /// "on demand" used to play in the normal rotation on Windows.
+  final OnDemandState _onDemand = OnDemandState();
+
+  /// Last now_playing report, re-sent on request_now_playing.
+  Map<String, dynamic>? _lastNowPlaying;
+
+  /// CMS "Play on demand": the item named by data.campaign_id plays now
+  /// (mode play) or at the next content boundary (queue / playqueue), for
+  /// data.repeat loops (0 = until stopped or midnight). Same as Linux/Android.
+  void _playOnDemand(Map jsonObj) {
+    final data = jsonObj['data'] is Map ? jsonObj['data'] as Map : jsonObj;
+    final id = data['campaign_id']?.toString();
+    final repeat = int.tryParse('${data['repeat'] ?? 1}') ?? 1;
+    final mode = data['mode']?.toString() ?? 'play';
+    if (KioskCampaignService.instance.showing) {
+      // It would play hidden under the kiosk: say so instead.
+      _mqttClientService.publish(
+          topic,
+          jsonEncode({
+            'action': 'player_logs',
+            'log': 'On-demand $id not played: a kiosk campaign is showing on this screen',
+            'type': 'warning',
+            'date_time': DateTime.now().toIso8601String(),
+          }),
+          retain: false);
+      return;
+    }
+    final campaigns = _campaignModel?.data?.playerCampaigns ?? const <Campaign>[];
+    final index = campaigns.indexWhere((c) => c.campaignId == id);
+    if (index < 0) {
+      _mqttClientService.publish(
+          topic,
+          jsonEncode({
+            'action': 'player_logs',
+            'log': 'On-demand $id skipped: not published to this player',
+            'type': 'warning',
+            'date_time': DateTime.now().toIso8601String(),
+          }),
+          retain: false);
+      return;
+    }
+    if (!_onDemand.start(id, repeat, mode, DateTime.now())) return;
+    _debugLog('on-demand $id started (repeat $repeat, mode ${_onDemand.mode})');
+    if (_onDemand.mode == 'play') {
+      // Interrupt now: the scan in _updateIndexForCampain starts after the
+      // current index, so point just before the on-demand item.
+      _currentIndexOfCapmaign = (index - 1 + campaigns.length) % campaigns.length;
+      _timerOfCampaign?.cancel();
+      _updateIndexForCampain();
+    }
+  }
+
+  void _stopOnDemand() {
+    if (!_onDemand.active) return;
+    _debugLog('on-demand ${_onDemand.campaignId} stopped by the CMS');
+    _onDemand.stop();
+    _timerOfCampaign?.cancel();
+    _updateIndexForCampain();
+  }
+
+  void _publishNowPlaying(Map<String, dynamic> message, {bool remember = true}) {
+    if (remember) _lastNowPlaying = message;
+    if (topic.isEmpty || !_mqttClientService.isConnected) return;
+    _mqttClientService.publish(topic, jsonEncode(message), retain: false);
+  }
 
   /// Index of the next playable (non-paused) campaign at or after [start],
   /// wrapping around at most once. Null if every campaign is paused.
@@ -4147,6 +4301,14 @@ EOF
   // index's duration without first mutating _currentIndexOfCapmaign to
   // point at it.
   int _durationForCampaignAt(int index) {
+    final scheduled = _scheduledDurationForCampaignAt(index);
+    if (scheduled > 0) return scheduled;
+    final c = campaignModel?.data?.playerCampaigns?[index];
+    // An on-demand play always gets its slot, even outside its own rules.
+    return c != null && _onDemand.isFor(c.campaignId) ? 15 : scheduled;
+  }
+
+  int _scheduledDurationForCampaignAt(int index) {
     final currentCampaign = campaignModel?.data?.playerCampaigns?[index];
     if (currentCampaign == null) return 0;
 
@@ -4191,6 +4353,9 @@ EOF
     // Check if the item is in the schedule or should always play
     if ((campaignSchedule.alwaysPlay ?? false) ||
         (hasRestrictions && checkRestrictions(restrictions)) ||
+        // Nothing restricts it: it plays, as on Android and Linux (it used
+        // to be skipped as "not scheduled").
+        (!hasRestrictions && campaignSchedule.period == null) ||
         (campaignSchedule.period != null &&
             campaignSchedule.period!.date != null &&
             campaignSchedule.period!.date!.start != null &&
@@ -4298,6 +4463,11 @@ EOF
     }
 
     final playableCampaigns = campaigns!;
+    // An on-demand play that used up its loops (or reached midnight) ends
+    // here, so the scan below goes back to the normal rotation.
+    if (_onDemand.expireIfDone(DateTime.now())) {
+      _debugLog('on-demand finished; back to the normal rotation');
+    }
 
     // W04: bounded scan (at most `count` candidates) for the next campaign
     // that is BOTH not paused AND currently schedule-eligible (a positive
@@ -4344,10 +4514,28 @@ EOF
       _timerOfCampaign =
           Timer(const Duration(seconds: 30), _updateIndexForCampain);
       _state = MqttState.noContent;
+      _publishNowPlaying(NowPlaying.noContent(DateTime.now()));
       notifyListeners();
       return;
     }
     _currentIndexOfCapmaign = eligibleIndex;
+    {
+      // What is on screen now, for the CMS Playing Loop (live).
+      final picked = playableCampaigns[eligibleIndex];
+      final onDemandNow = _onDemand.isFor(picked.campaignId);
+      if (onDemandNow) _onDemand.countPlay();
+      if ((picked.campaignId ?? '').isNotEmpty) {
+        _publishNowPlaying(NowPlaying.campaign(
+          campaignId: picked.campaignId!,
+          name: picked.campaignName,
+          playbackType: picked.playbackType,
+          reason: onDemandNow ? 'on_demand' : 'scheduled',
+          startedAt: DateTime.now(),
+          durationSeconds: eligibleDuration,
+          zoneCount: picked.zones?.length,
+        ));
+      }
+    }
 
     final nextCampaign = playableCampaigns[_currentIndexOfCapmaign];
     print(
@@ -4728,6 +4916,20 @@ EOF
   /// should have been withheld. Every such case is logged rather than passed
   /// over silently.
   bool _evaluateRestriction(Restriction restriction, DateTime now) {
+    final result = _evaluateRestrictionRule(restriction, now);
+    // A "don't play when" rule the backend could not rewrite into the
+    // opposite operator (device attribute, location, long date ranges)
+    // arrives with logic_operator NOT: its result is negated, as on Android.
+    // It used to be read as an ordinary rule, so it played the opposite way.
+    final applied = applyLogicOperator(restriction.logicOperator, result);
+    if (applied != result) {
+      _debugLog('checkRestrictions: ${restriction.type} rule is negated '
+          '(NOT): $result -> $applied');
+    }
+    return applied;
+  }
+
+  bool _evaluateRestrictionRule(Restriction restriction, DateTime now) {
     if (restriction.type == null || restriction.operator == null) {
       _debugLog('checkRestrictions: malformed restriction '
           '(type=${restriction.type} operator=${restriction.operator}) -> pass');
@@ -4750,6 +4952,11 @@ EOF
       case "player_os":
         return _checkTextRestriction(
             restriction, [Platform.operatingSystem], 'player_os');
+      case "player_attribute":
+        // Values set in the CMS (Device attributes); values[0] is the key.
+        // They used to be ignored, so these rules always passed on Windows.
+        return PlayerAttributes.instance
+            .matches(restriction.operator, restriction.values);
       default:
         _debugLog("checkRestrictions: unknown type '${restriction.type}' "
             "-> pass (not evaluated)");
@@ -4850,6 +5057,10 @@ EOF
     try {
       final data = response['data'];
       if (data is Map) {
+        // The pairing response carries the screen's attributes too (attrs).
+        unawaited(PlayerAttributes.instance
+            .load()
+            .then((_) => PlayerAttributes.instance.applyFromCms(data)));
         // Tags applied directly AND tags inherited from player groups. The
         // backend models the latter separately (players.service.ts exposes
         // tagsFromGroups from player.playerGroups), and a tag inherited from
@@ -5059,54 +5270,34 @@ EOF
           }
           return false;
 
+        // The backend writes date rules with these meanings (it rewrites
+        // "don't play before/after/between" into them), and Android reads
+        // them the same way:
+        //   on      -- today is one of the listed days
+        //   not-on  -- today is none of the listed days
+        //   is-before / is-after -- strictly before / after the day
+        // "on" used to mean "on or after", "not-on" only looked at the first
+        // day (so "don't play between A and B" blocked only day A) and
+        // "is-after" included the day itself.
         case "on":
-          if (values.isNotEmpty) {
-            final targetDate = DateTime.parse(values[0]);
-            final targetDateOnly =
-                DateTime(targetDate.year, targetDate.month, targetDate.day);
-            final nowDateOnly = DateTime(now.year, now.month, now.day);
-
-            final shouldPlay = nowDateOnly.isAtSameMomentAs(targetDateOnly) ||
-                nowDateOnly.isAfter(targetDateOnly);
-
-            print(
-                "DATE_CHECK:: on - target: ${targetDateOnly.toString().split(' ')[0]}, current: ${nowDateOnly.toString().split(' ')[0]}, shouldPlay: $shouldPlay");
+          {
+            final shouldPlay = dateIsOneOf(values, now);
+            print("DATE_CHECK:: on - targets: $values, shouldPlay: $shouldPlay");
             return shouldPlay;
           }
-          return false;
 
         case "is-before":
-          if (values.isNotEmpty) {
-            final targetDate = DateTime.parse(values[0]);
-            return now.isBefore(targetDate);
-          }
-          return false;
+          return values.isNotEmpty && dateIsBefore(values[0], now);
 
         case "is-after":
-          if (values.isNotEmpty) {
-            final targetDate = DateTime.parse(values[0]);
-            final targetDateOnly =
-                DateTime(targetDate.year, targetDate.month, targetDate.day);
-            final nowDateOnly = DateTime(now.year, now.month, now.day);
-
-            final shouldPlay = nowDateOnly.isAfter(targetDateOnly) ||
-                nowDateOnly.isAtSameMomentAs(targetDateOnly);
-
-            print(
-                "DATE_CHECK:: is-after - target: ${targetDateOnly.toString().split(' ')[0]}, current: ${nowDateOnly.toString().split(' ')[0]}, shouldPlay: $shouldPlay");
+          {
+            final shouldPlay = values.isNotEmpty && dateIsAfter(values[0], now);
+            print("DATE_CHECK:: is-after - target: ${values.isEmpty ? '-' : values[0]}, shouldPlay: $shouldPlay");
             return shouldPlay;
           }
-          return false;
 
         case "not-on":
-          if (values.isNotEmpty) {
-            final targetDate = DateTime.parse(values[0]);
-            final targetDateOnly =
-                DateTime(targetDate.year, targetDate.month, targetDate.day);
-            final nowDateOnly = DateTime(now.year, now.month, now.day);
-            return !(nowDateOnly.isAtSameMomentAs(targetDateOnly));
-          }
-          return false;
+          return !dateIsOneOf(values, now);
 
         default:
           print("Unknown date restriction operator: $operator");

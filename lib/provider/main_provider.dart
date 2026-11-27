@@ -10,6 +10,7 @@ import 'package:win32/win32.dart' as win32;
 
 import '../services/mqtt_client_service.dart';
 import '../utils/debug_log.dart' as debug;
+import '../utils/zone_canvas.dart' show playbackAreaSize;
 import '../view_models/mqtt_view_model.dart';
 import '../view_models/system_apply_settings_vm.dart';
 import '../views/campaign_view.dart';
@@ -83,15 +84,19 @@ class _MqttProviderState extends State<MqttProvider> {
       ],
       child: Consumer<MqttViewModel>(
         builder: (context, viewModel, child) {
-          final screen = MediaQuery.of(context).size;
           final interactive = viewModel.interactivity.activeCampaign;
           return RawKeyboardListener(
             focusNode: _focusNode,
             onKey: (event) => _onKey(event, viewModel),
             child: Listener(
               behavior: HitTestBehavior.translucent,
-              onPointerDown: (event) =>
-                  _onTap(event, viewModel, screen.width, screen.height),
+              // Touch positions are in the (possibly rotated) player's own
+              // space, so the regions are mapped against that space too,
+              // read at the moment of the touch.
+              onPointerDown: (event) {
+                final screen = playbackAreaSize(MediaQuery.of(context).size);
+                _onTap(event, viewModel, screen.width, screen.height);
+              },
               child: Stack(
                 fit: StackFit.expand,
                 children: [

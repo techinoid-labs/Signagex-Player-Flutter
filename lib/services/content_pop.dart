@@ -1,0 +1,306 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
+
+import '../utils/constants.dart' show baseurl;
+import '../utils/debug_log.dart' as debug;
+
+/// Content proof of play: what feeds the CMS content reports.
+///
+/// Follows the backend's docs/PLAYER_PROOF_OF_PLAY_CONTRACT.md:
+/// - one entry per image/video play, keyed by the payload's `item_id`;
+/// - `completed` / `partial` / `failed`, `played_at` in UTC;
+/// - plays of the same content, UTC day, status and reason are added
+///   together while they wait, and an entry gets a fresh `client_event_id`
+///   whenever it changes, so a retry can never be counted twice;
+/// - queued in a file in the app's data folder (survives restarts and app
+///   updates), entries older than 30 days dropped;
+/// - sent over REST (`POST v1/player/content-proof-of-play`) every 5 minutes,
+///   when 200 entries are waiting and when the screen reconnects, removed
+///   only once the backend confirms them.
+///
+/// The Windows player used to send proof of play for ads only, so Windows
+/// screens never appeared in content reports.
+class ContentProofOfPlay {
+  ContentProofOfPlay({
+    Future<Directory> Function()? storageDir,
+    Future<http.Response> Function(Uri url, String body)? post,
+    DateTime Function()? clock,
+  })  : _storageDir = storageDir ?? getApplicationSupportDirectory,
+        _post = post ?? _defaultPost,
+        _clock = clock ?? DateTime.now;
+
+  static final ContentProofOfPlay instance = ContentProofOfPlay();
+
+  static const _fileName = 'content_proof_of_play_queue.json';
+  static const maxBatch = 200;
+  static const _maxAge = Duration(days: 30);
+  static const sendEvery = Duration(minutes: 5);
+  static const _validReasons = {'scheduled', 'trigger', 'geofence', 'fallback'};
+
+  final Future<Directory> Function() _storageDir;
+  final Future<http.Response> Function(Uri url, String body) _post;
+  final DateTime Function() _clock;
+
+  /// The screen's player code; nothing is sent while it is empty.
+  String Function() playerCode = () => '';
+
+  final List<Map<String, dynamic>> _queue = [];
+  bool _loaded = false;
+  bool _sending = false;
+  Timer? _timer;
+
+  /// Waiting entries (for tests and diagnostics).
+  List<Map<String, dynamic>> get pending =>
+      List.unmodifiable(_queue.map(Map<String, dynamic>.from));
+
+  /// Starts the 5-minute send loop (idempotent).
+  void start() {
+    _timer ??= Timer.periodic(sendEvery, (_) => unawaited(flush()));
+    unawaited(_load());
+  }
+
+  /// One play of a library image or video.
+  ///
+  /// [itemId] is the media item's `item_id`; nothing is recorded without it
+  /// (web apps, compositions as a whole, text and ads have none).
+  Future<void> record({
+    required String? itemId,
+    required String status,
+    required double seconds,
+    String reason = 'scheduled',
+    int? completionPercent,
+    String? errorMessage,
+    int? zoneId,
+    String? campaignId,
+  }) async {
+    final id = itemId?.trim() ?? '';
+    if (id.isEmpty) return;
+    if (status != 'completed' && status != 'partial' && status != 'failed') {
+      return;
+    }
+    await _load();
+    final now = _clock().toUtc();
+    // A clock that has not been set yet would file the play under 1970.
+    if (now.year < 2020) return;
+    final day = now.toIso8601String().substring(0, 10);
+    final playbackReason = _validReasons.contains(reason) ? reason : 'scheduled';
+    final playSeconds = seconds.isFinite && seconds > 0 ? seconds : 0.0;
+
+    final existing = _queue.where((e) =>
+        e['content_id'] == id &&
+        e['_day'] == day &&
+        e['status'] == status &&
+        e['playback_reason'] == playbackReason &&
+        e['_inFlight'] != true);
+    if (existing.isNotEmpty) {
+      final entry = existing.first;
+      entry['play_count'] = (entry['play_count'] as int) + 1;
+      entry['playback_time'] =
+          _round((entry['playback_time'] as num).toDouble() + playSeconds);
+      entry['played_at'] = now.toIso8601String();
+      // Changed after it was built: a new id, so the backend cannot skip it
+      // as a duplicate of an older version it may already have.
+      entry['client_event_id'] = _uuidV4();
+      if (completionPercent != null) entry['completion_percent'] = completionPercent;
+      if (errorMessage != null) entry['error_message'] = errorMessage;
+    } else {
+      _queue.add({
+        'content_id': id,
+        'play_count': 1,
+        'playback_time': _round(playSeconds),
+        'played_at': now.toIso8601String(),
+        'status': status,
+        'playback_reason': playbackReason,
+        'client_event_id': _uuidV4(),
+        if (completionPercent != null)
+          'completion_percent': completionPercent.clamp(0, 100),
+        if (errorMessage != null && errorMessage.isNotEmpty)
+          'error_message': errorMessage.length > 200
+              ? errorMessage.substring(0, 200)
+              : errorMessage,
+        if (zoneId != null) 'zone_id': zoneId,
+        if (campaignId != null && campaignId.isNotEmpty) 'campaign_id': campaignId,
+        '_day': day,
+      });
+    }
+    await _save();
+    if (_queue.length >= maxBatch) unawaited(flush());
+  }
+
+  /// Sends what is waiting. Safe to call at any time.
+  Future<void> flush() async {
+    await _load();
+    if (_sending) return;
+    final code = playerCode().trim();
+    if (code.isEmpty || _queue.isEmpty) return;
+    _sending = true;
+    try {
+      _dropOld();
+      final batch = _queue.take(maxBatch).toList();
+      if (batch.isEmpty) return;
+      for (final e in batch) {
+        e['_inFlight'] = true;
+      }
+      final body = jsonEncode({
+        'player_code': code,
+        'contents': batch.map(_wireEntry).toList(),
+      });
+      http.Response response;
+      try {
+        response = await _post(
+            Uri.parse('${baseurl}player/content-proof-of-play'), body);
+      } catch (e) {
+        _log('send failed (${e.runtimeType}); kept for the next try');
+        _clearInFlight(batch);
+        return;
+      }
+      _handleResponse(batch, response);
+      _clearInFlight(batch);
+      await _save();
+    } finally {
+      _sending = false;
+    }
+  }
+
+  void _handleResponse(List<Map<String, dynamic>> batch, http.Response response) {
+    final status = response.statusCode;
+    dynamic decoded;
+    try {
+      decoded = jsonDecode(response.body);
+    } catch (_) {
+      decoded = null;
+    }
+    final results = decoded is Map && decoded['results'] is List
+        ? decoded['results'] as List
+        : null;
+
+    if ((status == 201 || status == 200 || status == 400) && results != null) {
+      // One result per entry, in order (entries are never merged on our side
+      // in one message: each has its own client_event_id).
+      for (var i = 0; i < batch.length && i < results.length; i++) {
+        final r = results[i];
+        final error = r is Map ? r['error']?.toString() : null;
+        if (error == null || error.isEmpty) {
+          _queue.remove(batch[i]);
+        } else if (error.contains('Content not found') ||
+            error.contains('content_id is required')) {
+          _log('dropped ${batch[i]['content_id']}: $error');
+          _queue.remove(batch[i]);
+        }
+        // Anything else is a storage error: retried with the same id.
+      }
+      return;
+    }
+    if (status == 400) {
+      final message = decoded is Map ? decoded['message'] : null;
+      if (message is List) {
+        // Validation error: a payload bug. Retrying it unchanged cannot work.
+        _log('batch rejected by validation, dropped: $message');
+        for (final e in batch) {
+          _queue.remove(e);
+        }
+      } else {
+        // "Player not found" (deleted or unpaired screen): keep the plays and
+        // try again once paired; the 30-day limit bounds the queue.
+        _log('batch refused ($message); kept');
+      }
+      return;
+    }
+    _log('send returned HTTP $status; kept for the next try');
+  }
+
+  Map<String, dynamic> _wireEntry(Map<String, dynamic> e) {
+    final out = <String, dynamic>{};
+    e.forEach((k, v) {
+      if (!k.startsWith('_')) out[k] = v;
+    });
+    return out;
+  }
+
+  void _clearInFlight(List<Map<String, dynamic>> batch) {
+    for (final e in batch) {
+      e.remove('_inFlight');
+    }
+  }
+
+  void _dropOld() {
+    final cutoff = _clock().toUtc().subtract(_maxAge);
+    _queue.removeWhere((e) {
+      final at = DateTime.tryParse('${e['played_at']}');
+      return at == null || at.isBefore(cutoff);
+    });
+  }
+
+  Future<File> _file() async {
+    final dir = await _storageDir();
+    if (!await dir.exists()) await dir.create(recursive: true);
+    return File('${dir.path}${Platform.pathSeparator}$_fileName');
+  }
+
+  Future<void> _load() async {
+    if (_loaded) return;
+    _loaded = true;
+    try {
+      final file = await _file();
+      if (!await file.exists()) return;
+      final data = jsonDecode(await file.readAsString());
+      if (data is List) {
+        for (final e in data) {
+          if (e is Map && e['content_id'] is String) {
+            final entry = Map<String, dynamic>.from(e)..remove('_inFlight');
+            _queue.add(entry);
+          }
+        }
+      }
+      _dropOld();
+    } catch (e) {
+      _log('could not read the queue ($e); starting empty');
+    }
+  }
+
+  // Saves run one after another: two at once could leave no file at all.
+  Future<void> _saveChain = Future.value();
+
+  Future<void> _save() {
+    final snapshot = jsonEncode(_queue);
+    _saveChain = _saveChain.then((_) => _write(snapshot)).catchError((_) {});
+    return _saveChain;
+  }
+
+  Future<void> _write(String json) async {
+    try {
+      final file = await _file();
+      final tmp = File('${file.path}.tmp');
+      await tmp.writeAsString(json, flush: true);
+      // Replaces the old file in one step (on Windows too).
+      await tmp.rename(file.path);
+    } catch (e) {
+      _log('could not save the queue ($e)');
+    }
+  }
+
+  static double _round(double v) => (v * 10).roundToDouble() / 10;
+
+  static final Random _random = Random.secure();
+
+  static String _uuidV4() {
+    final b = List<int>.generate(16, (_) => _random.nextInt(256));
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    String hex(int from, int to) =>
+        b.sublist(from, to).map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+    return '${hex(0, 4)}-${hex(4, 6)}-${hex(6, 8)}-${hex(8, 10)}-${hex(10, 16)}';
+  }
+
+  static Future<http.Response> _defaultPost(Uri url, String body) => http
+      .post(url, headers: {'Content-Type': 'application/json'}, body: body)
+      .timeout(const Duration(seconds: 30));
+
+  static void _log(String message) =>
+      debug.debugLog('ContentProofOfPlay', message);
+}

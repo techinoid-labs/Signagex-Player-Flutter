@@ -17,11 +17,18 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 import 'package:digital_signage/services/kiosk_campaign.dart' show KioskCampaignService;
 import 'package:digital_signage/services/kiosk_video_pause.dart';
+import 'package:digital_signage/services/content_pop.dart';
 import 'package:digital_signage/models/ad_proof_of_play_model.dart';
 import 'package:digital_signage/models/compaign_model.dart';
 import 'package:digital_signage/utils/constants.dart';
 import 'package:digital_signage/utils/debug_log.dart' as debug;
 import 'package:digital_signage/utils/log_format.dart';
+import 'package:digital_signage/utils/zone_canvas.dart';
+import 'package:digital_signage/utils/ad_frequency.dart';
+import 'package:digital_signage/utils/web_page_retry.dart';
+import 'package:digital_signage/utils/web_stall_policy.dart';
+import 'package:flutter_phoenix/flutter_phoenix.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../view_models/mqtt_view_model.dart';
 import '../views/downloading_screen.dart';
@@ -517,10 +524,12 @@ class _CampaignViewState extends State<CampaignView> {
         }
       } else {
         print('$yellow⚠️  CAMPAIGN: No restrictions configured$reset');
+        // Nothing restricts it, so it plays (Android/Linux). Only an old-style
+        // schedule (period) without rules still waits for the rotation check.
+        campaignCanPlay = campaignSchedule?.period == null;
         _debugLog(
             'campaignId=${campaign.campaignId} alwaysPlay=false and no restrictions '
-            'configured -- campaignCanPlay=false (Campaign Not Scheduled screen)');
-        campaignCanPlay = false;
+            '-- campaignCanPlay=$campaignCanPlay');
       }
     }
 
@@ -606,8 +615,8 @@ class _CampaignViewState extends State<CampaignView> {
             Image.asset(
               "assets/images/background.png",
               fit: BoxFit.cover,
-              height: MediaQuery.of(context).size.height,
-              width: MediaQuery.of(context).size.width,
+              height: double.infinity,
+              width: double.infinity,
             ),
             const Center(
               child: Column(
@@ -738,18 +747,46 @@ class _CampaignViewState extends State<CampaignView> {
     return IgnorePointer(child: Stack(children: children));
   }
 
+  // Laid out in the space this widget is actually given. Under a 90/270
+  // degree CMS rotation that is the rotated box, which MediaQuery (the
+  // unrotated window) does not report: the zones were sized for the window
+  // and ran off a rotated screen. LayoutBuilder also lays them out again
+  // whenever that space changes, such as a rotation while playing.
   Widget _buildZones(
     PlayerCampaign campaign,
     List<Campaign> playerCampaigns,
     bool campaignCanPlay,
   ) {
-    final screenSize = MediaQuery.of(context).size;
-    final deviceWidth = screenSize.width;
-    final deviceHeight = screenSize.height;
+    return LayoutBuilder(
+      builder: (context, constraints) => _buildZonesIn(
+        campaign,
+        playerCampaigns,
+        campaignCanPlay,
+        layoutArea(constraints, context),
+      ),
+    );
+  }
 
-    final campaignWidth = campaign.resolution?.width?.toDouble() ?? deviceWidth;
-    final campaignHeight =
-        campaign.resolution?.height?.toDouble() ?? deviceHeight;
+  Widget _buildZonesIn(
+    PlayerCampaign campaign,
+    List<Campaign> playerCampaigns,
+    bool campaignCanPlay,
+    Size area,
+  ) {
+    final deviceWidth = area.width;
+    final deviceHeight = area.height;
+
+    // The layout's own canvas (portrait layouts included), else the older
+    // resolution -- see ZoneCanvas. With neither, the screen size as before.
+    final zoneCanvas = (campaign.canvas == null && campaign.resolution == null)
+        ? null
+        : ZoneCanvas.resolve(
+            canvas: campaign.canvas,
+            fallback: campaign.resolution,
+            zones: campaign.zones,
+          );
+    final campaignWidth = zoneCanvas?.width?.toDouble() ?? deviceWidth;
+    final campaignHeight = zoneCanvas?.height?.toDouble() ?? deviceHeight;
 
     // A single uniform scale (the smaller of the two independent axis
     // ratios) keeps every zone/shape's proportions correct -- matching the
@@ -840,6 +877,25 @@ class _CampaignViewState extends State<CampaignView> {
   }
 }
 
+/// The space content is laid out in: the constraints this widget was given
+/// (already the rotated box under a CMS rotation), or the window with the
+/// rotation applied when a side is unbounded.
+Size layoutArea(BoxConstraints constraints, BuildContext context) {
+  final window = playbackAreaSize(MediaQuery.of(context).size);
+  return Size(
+    constraints.hasBoundedWidth ? constraints.maxWidth : window.width,
+    constraints.hasBoundedHeight ? constraints.maxHeight : window.height,
+  );
+}
+
+/// An image or video being counted for content proof of play.
+class _ContentPlay {
+  _ContentPlay(this.media, this.startedAt, this.expectedSeconds);
+  final MediaItem media;
+  final DateTime startedAt;
+  final int expectedSeconds;
+}
+
 /// The CMS animation on a composition object. Each object is one zone with
 /// one media item, so the zone's first item carries it.
 Map<String, dynamic>? _zoneAnimation(CampaignZone zone) {
@@ -868,12 +924,24 @@ class InteractivityContentView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // The rotated box under a CMS rotation, like CampaignView._buildZones.
+    return LayoutBuilder(
+      builder: (context, constraints) =>
+          _buildIn(context, layoutArea(constraints, context)),
+    );
+  }
+
+  Widget _buildIn(BuildContext context, Size screenSize) {
     final mqttViewModel = Provider.of<MqttViewModel>(context, listen: false);
-    final screenSize = MediaQuery.of(context).size;
-    final campaignWidth =
-        campaign.resolution?.width?.toDouble() ?? screenSize.width;
-    final campaignHeight =
-        campaign.resolution?.height?.toDouble() ?? screenSize.height;
+    final zoneCanvas = (campaign.canvas == null && campaign.resolution == null)
+        ? null
+        : ZoneCanvas.resolve(
+            canvas: campaign.canvas,
+            fallback: campaign.resolution,
+            zones: campaign.zones,
+          );
+    final campaignWidth = zoneCanvas?.width?.toDouble() ?? screenSize.width;
+    final campaignHeight = zoneCanvas?.height?.toDouble() ?? screenSize.height;
     final scale = min(
       screenSize.width / campaignWidth,
       screenSize.height / campaignHeight,
@@ -956,6 +1024,11 @@ class VideoPlaylistWidget extends StatefulWidget {
 class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
   int _currentMediaIndex = 0;
   Timer? _timer;
+
+  // Content proof of play: the image/video on screen now, and the timer that
+  // counts a single-item zone's plays (such a zone never moves on).
+  _ContentPlay? _contentPlay;
+  Timer? _contentPopTimer;
   Timer? _restrictionCheckTimer;
   double _opacity = 1.0;
   VideoPlayerController? _videoController;
@@ -1034,7 +1107,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
       if (restrictions != null && restrictions.isNotEmpty) {
         canPlay = mqttViewModel.checkRestrictions(restrictions);
       } else {
-        canPlay = false;
+        // Nothing restricts it: it plays (same rule as _buildScreen).
+        canPlay = widget.campaignSchedule?.period == null;
       }
     }
 
@@ -1189,8 +1263,17 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
           if (zoneBottom > maxY) maxY = zoneBottom.toDouble();
         }
 
-        final resW = linked?.resolution?.width?.toDouble();
-        final resH = linked?.resolution?.height?.toDouble();
+        // The nested campaign's own canvas when the backend sends it (so a
+        // portrait layout, or one whose zones stop short of its edges, keeps
+        // its shape), else the linked composition's size, else the furthest
+        // zone edge as before -- see ZoneCanvas.
+        final nestedCanvas = ZoneCanvas.resolve(
+          canvas: media.canvas,
+          fallback: linked?.resolution,
+          zones: zones,
+        );
+        final resW = nestedCanvas?.width?.toDouble();
+        final resH = nestedCanvas?.height?.toDouble();
         final nestedCoordinateBaseWidth = (resW != null && resW > 0)
             ? resW
             : (maxX > 0 ? maxX : constraints.maxWidth);
@@ -1366,6 +1449,22 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
       return;
     }
 
+    // The ad's hourly cap (ad_slot.schedule.rules plays_per_hour), spread
+    // over the hour, as on Android. A capped-out ad is not a play: nothing is
+    // reported, and the lane moves on.
+    if (currentMedia.isAd) {
+      final blocked = AdPlayCounter.instance.blockReasonFor(
+          currentMedia.settings?.slotTimelineId,
+          currentMedia.adScheduleRules,
+          DateTime.now());
+      if (blocked != null) {
+        _debugLog('zone=${widget.zoneId} ad ${currentMedia.settings?.slotTimelineId} '
+            'not played now: $blocked');
+        _skipMediaAfterDelay();
+        return;
+      }
+    }
+
     // Missing schedule = play (SignageX layers often omit schedule on stickers/compositions).
     if (currentMedia.schedule == null ||
         (currentMedia.schedule?.alwaysPlay ?? false)) {
@@ -1391,6 +1490,12 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         } else {
           print('$red❌ MEDIA: Restrictions FAILED → Media cannot play$reset');
         }
+      } else if (currentMedia.schedule?.period == null) {
+        // Nothing restricts this item: it plays, as on Android and Linux. It
+        // used to be skipped as "no schedule configured".
+        shouldPlay = true;
+        _debugLog('zone=${widget.zoneId} id=${currentMedia.id} '
+            'alwaysPlay=false, no rules -> plays');
       } else {
         print(
             '$yellow⚠️  MEDIA: No restrictions configured and alwaysPlay = false$reset');
@@ -1412,6 +1517,13 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
 
     if (shouldPlay) {
       final effectiveDuration = _effectiveMediaDurationSeconds(currentMedia);
+      _beginContentPlay(currentMedia, effectiveDuration);
+      if (currentMedia.isAd) {
+        final slot = currentMedia.settings?.slotTimelineId;
+        if (slot != null && slot.isNotEmpty) {
+          AdPlayCounter.instance.recordStart(slot, DateTime.now());
+        }
+      }
       print(
           '$green▶️  MEDIA: Loading and playing media (duration: $effectiveDuration seconds)$reset');
       _debugLog(
@@ -1458,12 +1570,90 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
     return int.tryParse(parts.last) ?? int.tryParse(widget.zoneId) ?? 0;
   }
 
+  /// Starts counting [media] for content proof of play, when it is a library
+  /// image or video (it has an `item_id`).
+  void _beginContentPlay(MediaItem media, int seconds) {
+    _finishContentPlay();
+    _contentPopTimer?.cancel();
+    _contentPopTimer = null;
+    final type = (media.mediaType ?? '').toLowerCase();
+    if (media.isAd ||
+        _isNestedCampaign(media) ||
+        media.itemId == null ||
+        !(type.startsWith('image') || type.startsWith('video'))) {
+      return;
+    }
+    final expected = seconds > 0 ? seconds : 15;
+    _contentPlay = _ContentPlay(media, DateTime.now(), expected);
+    if (widget.mediaItems.length <= 1) {
+      // One item: it stays on screen, so a play is counted each time its
+      // duration has passed (a looping video counts once per loop).
+      _contentPopTimer = Timer.periodic(Duration(seconds: expected), (_) {
+        final play = _contentPlay;
+        if (play == null || _isDisposed) return;
+        _finishContentPlay();
+        _contentPlay = _ContentPlay(play.media, DateTime.now(), play.expectedSeconds);
+      });
+    }
+  }
+
+  /// Ends the current play: `completed` once 90% of its time was on screen,
+  /// otherwise `partial`. Under a second on screen is not a play.
+  void _finishContentPlay() {
+    final play = _contentPlay;
+    _contentPlay = null;
+    if (play == null) return;
+    final shown =
+        DateTime.now().difference(play.startedAt).inMilliseconds / 1000.0;
+    if (shown < 1) return;
+    final complete = shown >= play.expectedSeconds * 0.9;
+    unawaited(ContentProofOfPlay.instance.record(
+      itemId: play.media.itemId,
+      status: complete ? 'completed' : 'partial',
+      seconds: shown,
+      completionPercent: complete
+          ? null
+          : (shown * 100 / play.expectedSeconds).round().clamp(0, 99),
+      reason: _contentPlayReason,
+      zoneId: _parseZoneId(),
+      campaignId: widget.campaignId,
+    ));
+  }
+
+  /// An image or video that should have played but could not be loaded.
+  void _failContentPlay(MediaItem media, String error) {
+    if (identical(_contentPlay?.media, media)) _contentPlay = null;
+    final type = (media.mediaType ?? '').toLowerCase();
+    if (media.isAd ||
+        media.itemId == null ||
+        !(type.startsWith('image') || type.startsWith('video'))) {
+      return;
+    }
+    unawaited(ContentProofOfPlay.instance.record(
+      itemId: media.itemId,
+      status: 'failed',
+      seconds: 0,
+      errorMessage: error,
+      reason: _contentPlayReason,
+      zoneId: _parseZoneId(),
+      campaignId: widget.campaignId,
+    ));
+  }
+
+  String get _contentPlayReason =>
+      widget.zoneId.startsWith('interactivity_') ? 'trigger' : 'scheduled';
+
   Future<void> _sendAdProofOfPlay(
     MediaItem adMedia, {
     required String status,
     int? completionPercent,
     String? errorMessage,
   }) async {
+    // Every load failure in this widget is reported through here; for a
+    // library image or video it is also a failed content play.
+    if (status == 'failed' && errorMessage == 'creative_load_error') {
+      _failContentPlay(adMedia, 'could not load ${adMedia.mediaType ?? 'media'}');
+    }
     if (!adMedia.isAd) return;
 
     // W17: both terminal outcomes ('completed' and 'failed') must be
@@ -1876,6 +2066,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
 
   void _onMediaEnd() {
     _timer?.cancel();
+    _finishContentPlay();
 
     if (_videoController != null) {
       _videoController!.removeListener(_checkVideoPlaybackDuration);
@@ -1980,6 +2171,9 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         'campaignId=${widget.campaignId ?? "N/A"} mediaIndex=$_currentMediaIndex '
         'hadVideoController=${_videoController != null}');
     _isDisposed = true;
+    // Cut short by a campaign change, a trigger, a schedule end...
+    _finishContentPlay();
+    _contentPopTimer?.cancel();
     KioskCampaignService.instance.removeListener(_onKioskChanged);
     _timer?.cancel();
     _restrictionCheckTimer?.cancel();
@@ -3414,9 +3608,34 @@ class WBViewWidget extends StatefulWidget {
   State<WBViewWidget> createState() => _WBViewWidgetState();
 }
 
+/// Counts the page's animation frames; answers "<frames>|<visibility>".
+const _webFrameProbe = "(function(){var w=window;if(!w.__sgxFrames){w.__sgxFrames=1;"
+    "var t=function(){w.__sgxFrames++;w.requestAnimationFrame(t);};"
+    "w.requestAnimationFrame(t);}return w.__sgxFrames+'|'+document.visibilityState;})()";
+const _webStallRestartKey = 'windows_web_stall_restart_at';
+const _webStallRebootKey = 'windows_web_stall_reboot_at';
+
 class _WBViewWidgetState extends State<WBViewWidget> {
   InAppWebViewController? _webViewController;
   double progress = 0;
+
+  // Recovery, ported from the Linux player (Android does the same):
+  // - a page that fails to load is retried (5 s, then backing off to 60 s);
+  // - a loaded page that freezes (stops answering, or stops drawing while
+  //   visible) is reloaded, then the player restarts, then at most one
+  //   reboot every 6 hours (WebStallPolicy). The lines it logs are the ones
+  //   the CMS screen-health alerts read ("content froze").
+  // Both used to be missing: a failed or frozen web app stayed blank or
+  // stuck until the next publish.
+  final WebPageRetry _retry = WebPageRetry();
+  final WebStallPolicy _stall = WebStallPolicy();
+  Timer? _retryTimer;
+  Timer? _stallTimer;
+  bool _failed = false;
+  bool _probing = false;
+  bool _escalating = false;
+  bool _probeWorks = false;
+  String? _targetUrl;
   // Timing instrumentation -- neither this widget's own native-control
   // creation time nor the target page's actual load time were logged
   // anywhere before, so a slow/white-screen web app zone gave no way to
@@ -3431,12 +3650,128 @@ class _WBViewWidgetState extends State<WBViewWidget> {
     super.initState();
     _debugLog(
         'WBViewWidget created for ${widget.media} at $_createdAt');
+    _stall.reset(DateTime.now());
+    _retryTimer = Timer.periodic(const Duration(seconds: 5), (_) => _retryFailedPage());
+    _stallTimer = Timer.periodic(const Duration(seconds: 10), (_) => _checkFrozen());
   }
 
   @override
   void dispose() {
+    _retryTimer?.cancel();
+    _stallTimer?.cancel();
     _webViewController?.dispose();
     super.dispose();
+  }
+
+  void _report(String message, String type) {
+    try {
+      Provider.of<MqttViewModel>(context, listen: false).reportPlayerLog(message, type);
+    } catch (_) {}
+  }
+
+  Future<void> _retryFailedPage() async {
+    final controller = _webViewController;
+    final url = _targetUrl;
+    if (!mounted || controller == null || url == null || !_failed) return;
+    final now = DateTime.now();
+    if (!_retry.shouldRetry(now)) return;
+    _retry.attempted(now);
+    _debugLog('WBViewWidget retrying a page that failed to load: $url');
+    try {
+      await controller.loadUrl(urlRequest: URLRequest(url: WebUri.uri(Uri.parse(url))));
+    } catch (e) {
+      _debugLog('WBViewWidget retry unavailable: $e');
+    }
+  }
+
+  Future<void> _checkFrozen() async {
+    final controller = _webViewController;
+    // A page that failed to load is the retry's job, not a freeze. A web app
+    // hidden under a kiosk is allowed to stand still.
+    if (!mounted || controller == null || _failed || _probing || _escalating) return;
+    if (KioskCampaignService.instance.showing) {
+      _stall.reset(DateTime.now());
+      return;
+    }
+    _probing = true;
+    try {
+      String? frames;
+      var visible = true;
+      try {
+        final answer = await controller
+            .evaluateJavascript(source: _webFrameProbe)
+            .timeout(const Duration(seconds: 5));
+        final text = answer?.toString() ?? '';
+        if (text.contains('|')) {
+          final parts = text.split('|');
+          frames = parts.first;
+          visible = parts.last != 'hidden';
+        }
+      } catch (_) {
+        // No answer in time: the page is hung.
+      }
+      if (!mounted) return;
+      if (frames != null) _probeWorks = true;
+      // A page the probe never reached (still loading, or a viewer that does
+      // not run scripts) must never look frozen.
+      if (!_probeWorks) return;
+      final wasRecovering = _stall.recovering;
+      final prefs = await SharedPreferences.getInstance();
+      DateTime? readTime(String key) {
+        final v = prefs.getInt(key);
+        return v == null ? null : DateTime.fromMillisecondsSinceEpoch(v);
+      }
+
+      final action = _stall.sample(
+        now: DateTime.now(),
+        frames: frames,
+        visible: visible,
+        lastRestart: readTime(_webStallRestartKey),
+        lastReboot: readTime(_webStallRebootKey),
+      );
+      if (wasRecovering && !_stall.recovering) {
+        _report('Screen content is moving again after an automatic reload', 'info');
+      }
+      await _actOnStall(action, prefs);
+    } finally {
+      _probing = false;
+    }
+  }
+
+  Future<void> _actOnStall(WebStallAction action, SharedPreferences prefs) async {
+    switch (action) {
+      case WebStallAction.none:
+        return;
+      case WebStallAction.reload:
+        _report('Screen content froze; reloading the page automatically', 'warning');
+        final url = _targetUrl;
+        if (url == null) return;
+        try {
+          await _webViewController?.loadUrl(
+              urlRequest: URLRequest(url: WebUri.uri(Uri.parse(url))));
+        } catch (e) {
+          _debugLog('WBViewWidget reload unavailable: $e');
+        }
+        return;
+      case WebStallAction.restartPlayer:
+      case WebStallAction.reboot:
+        _escalating = true;
+        final reboot = action == WebStallAction.reboot;
+        await prefs.setInt(reboot ? _webStallRebootKey : _webStallRestartKey,
+            DateTime.now().millisecondsSinceEpoch);
+        _report(
+            reboot
+                ? 'Screen content froze again after a restart; rebooting the screen'
+                : 'Screen content froze again after a reload; restarting the player',
+            'error');
+        if (!mounted) return;
+        if (reboot) {
+          await Provider.of<MqttViewModel>(context, listen: false).rebootForFrozenContent();
+          return;
+        }
+        // A fresh widget tree: every WebView2 is recreated.
+        Phoenix.rebirth(context);
+    }
   }
 
   @override
@@ -3454,6 +3789,7 @@ class _WBViewWidgetState extends State<WBViewWidget> {
     } else {
       targetUrl = 'file://${widget.media}';
     }
+    _targetUrl = targetUrl;
 
     // #region agent log
     _agentDebugLog(
@@ -3502,6 +3838,10 @@ class _WBViewWidgetState extends State<WBViewWidget> {
               onLoadStop: (controller, url) {
                 widget.onPageReady?.call();
                 if (!mounted) return;
+                if (_failed) _report('Web page recovered', 'info');
+                _failed = false;
+                _retry.recovered();
+                if (!_stall.recovering) _stall.reset(DateTime.now());
                 _debugLog(
                     'WBViewWidget page finished loading after ${DateTime.now().difference(_createdAt).inMilliseconds}ms: $url');
                 setState(() {
@@ -3511,6 +3851,12 @@ class _WBViewWidgetState extends State<WBViewWidget> {
               onReceivedError: (controller, request, error) {
                 _debugLog(
                     'WBViewWidget load error after ${DateTime.now().difference(_createdAt).inMilliseconds}ms: ${error.description} (${request.url})');
+                // Only the page itself failing (not one of its images or
+                // scripts) is retried.
+                if (request.isForMainFrame != false && !_failed) {
+                  _failed = true;
+                  _report('Web page connection failed; automatic retry active', 'warning');
+                }
               },
               onReceivedHttpError: (controller, request, errorResponse) {
                 _debugLog(
