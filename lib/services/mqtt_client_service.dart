@@ -11,6 +11,7 @@ import 'package:mqtt5_client/mqtt5_server_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:typed_data/typed_data.dart';
 
+import 'app_sdk.dart';
 import 'content_pop.dart';
 
 import 'package:digital_signage/utils/debug_log.dart' as debug;
@@ -137,8 +138,10 @@ class MqttClientService {
     print('MQTT_LOGS:: Connected callback fired');
     print('MQTT_LOGS:: Connection state: ${_client.connectionStatus?.state}');
     _connectedSince = DateTime.now();
-    // Back online: send the proof of play queued while offline.
+    // Back online: send the proof of play, app events and plugin values
+    // queued while offline.
     unawaited(ContentProofOfPlay.instance.flush());
+    Future<void>.delayed(const Duration(seconds: 2), AppSdkController.instance.flush);
   }
 
   void _onDisconnected() {

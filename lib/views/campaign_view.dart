@@ -18,6 +18,10 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:digital_signage/services/kiosk_campaign.dart' show KioskCampaignService;
 import 'package:digital_signage/services/kiosk_video_pause.dart';
 import 'package:digital_signage/services/content_pop.dart';
+import 'package:digital_signage/services/app_sdk.dart';
+import 'package:digital_signage/services/data_feed_binding.dart';
+import 'package:digital_signage/widgets/feed_bound.dart';
+import 'dart:collection' show UnmodifiableListView;
 import 'package:digital_signage/models/ad_proof_of_play_model.dart';
 import 'package:digital_signage/models/compaign_model.dart';
 import 'package:digital_signage/utils/constants.dart';
@@ -1029,6 +1033,60 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
   // counts a single-item zone's plays (such a zone never moves on).
   _ContentPlay? _contentPlay;
   Timer? _contentPopTimer;
+
+  // For web apps' playbackInfo: when the current item started, its length.
+  DateTime _itemStartedAt = DateTime.now();
+  int? _itemSeconds;
+
+  AppPlayback _appPlayback() {
+    Campaign? campaign;
+    for (final c in widget.playerCampaigns) {
+      if (c.campaignId == widget.campaignId) {
+        campaign = c;
+        break;
+      }
+    }
+    return AppPlayback(
+      campaignId: widget.campaignId,
+      campaignName: campaign?.campaignName,
+      campaignTags: campaign?.campaignTags ?? const [],
+      durationSeconds: _itemSeconds,
+      reasonType: widget.zoneId.startsWith('interactivity_') ? 'unknown' : 'time',
+      startedAt: _itemStartedAt,
+    );
+  }
+
+  /// A composition element bound to a data feed shows the live value,
+  /// cycling through the feed's rows as the CMS editor does (ported from the
+  /// Linux player, which follows Android); anything else is built with its
+  /// saved [fallback]. The backend already sends the current value, so this
+  /// only adds the cycling and the 60 s refresh.
+  Widget _feedBound(MediaItem media, String fallback, Widget Function(String) builder) {
+    final binding = FeedBinding.fromJson(media.dataFeed);
+    if (binding == null) return builder(fallback);
+    return FeedBound(
+      binding: binding,
+      elementId: media.id ?? '',
+      fallback: fallback,
+      builder: builder,
+    );
+  }
+
+  /// `signage.stopThisItem`: end this item [delayMs] from now (unless it has
+  /// already moved on); with [stopParent] the whole campaign moves on.
+  void _stopWebAppItem(int delayMs, bool stopParent) {
+    final index = _currentMediaIndex;
+    final startedAt = _itemStartedAt;
+    Timer(Duration(milliseconds: delayMs), () {
+      if (!mounted || _isDisposed) return;
+      if (_currentMediaIndex != index || _itemStartedAt != startedAt) return;
+      if (stopParent) {
+        _mqttViewModel?.stopCurrentCampaign();
+      } else {
+        _onMediaEnd();
+      }
+    });
+  }
   Timer? _restrictionCheckTimer;
   double _opacity = 1.0;
   VideoPlayerController? _videoController;
@@ -1517,6 +1575,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
 
     if (shouldPlay) {
       final effectiveDuration = _effectiveMediaDurationSeconds(currentMedia);
+      _itemStartedAt = DateTime.now();
+      _itemSeconds = effectiveDuration;
       _beginContentPlay(currentMedia, effectiveDuration);
       if (currentMedia.isAd) {
         final slot = currentMedia.settings?.slotTimelineId;
@@ -2598,6 +2658,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
                   key: _webAppKeyForStableId(stableId),
                   media: mediaUrl,
                   onMediaEnd: _onMediaEnd,
+                  playback: _appPlayback,
+                  onStopThisItem: _stopWebAppItem,
                   onPageReady: () => _readyWebAppStableIds.add(stableId),
                 ),
               ),
@@ -2636,6 +2698,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
                   key: _webAppKeyForStableId(stableId),
                   media: mediaUrl,
                   onMediaEnd: _onMediaEnd,
+                  playback: _appPlayback,
+                  onStopThisItem: _stopWebAppItem,
                   onPageReady: () => _readyWebAppStableIds.add(stableId),
                 ),
               ),
@@ -2667,10 +2731,13 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         _webViewWidgetBuilders[cacheKey] = () => RepaintBoundary(
               key: ValueKey(cacheKey),
               child: SizedBox.expand(
-                child: TextWidget(
+                child: _feedBound(media, media.settings?.text ?? '', (text) => TextWidget(
                   key: ValueKey(cacheKey),
-                  html: media.settings?.html ?? '',
-                  text: media.settings?.text ?? '',
+                  // A bound element shows the feed value as plain text.
+                  html: FeedBinding.fromJson(media.dataFeed) != null
+                      ? ''
+                      : media.settings?.html ?? '',
+                  text: text,
                   onTextEnd: _onMediaEnd,
                   transitionType: media.settings?.transition ?? 'none',
                   fontSize: scaledFontSize,
@@ -2678,7 +2745,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
                   fill: media.settings?.fill,
                   strokeWidth: scaledStrokeWidth,
                   shadowBlur: scaledShadowBlur,
-                ),
+                )),
               ),
             );
       }
@@ -2740,9 +2807,10 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
     if (mediaType.startsWith('image')) {
       print(
           "[LOG] _buildMediaWidget - Building ImageWidget for image type: $mediaType");
-      return ImageWidget(
-        key: ValueKey(media.id ?? ''),
-        filePath: mediaUrl,
+      // A feed-bound image takes its source from the feed (as on Android).
+      return _feedBound(media, mediaUrl, (src) => ImageWidget(
+        key: ValueKey('${media.id ?? ''}_$src'),
+        filePath: src,
         onImageEnd: () {
           _onMediaEnd();
         },
@@ -2755,7 +2823,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
           status: 'failed',
           errorMessage: 'creative_load_error',
         ),
-      );
+      ));
     }
 
     if (mediaType.startsWith('video')) {
@@ -2797,6 +2865,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
                   key: _webAppKeyForStableId(stableId),
                   media: iframeUrl,
                   onMediaEnd: _onMediaEnd,
+                  playback: _appPlayback,
+                  onStopThisItem: _stopWebAppItem,
                   onPageReady: () => _readyWebAppStableIds.add(stableId),
                 ),
               ),
@@ -2866,6 +2936,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         key: ValueKey(media.id ?? ''),
         media: mediaUrl,
         onMediaEnd: _onMediaEnd,
+        playback: _appPlayback,
+        onStopThisItem: _stopWebAppItem,
       );
     } else if (isSvgContent(mediaUrl)) {
       return SvgWidget(
@@ -3597,11 +3669,20 @@ class WBViewWidget extends StatefulWidget {
   // which doesn't gate anything itself) don't need it.
   final VoidCallback? onPageReady;
 
+  /// What a web app page is playing as, for its `signage.playbackInfo()`
+  /// (APP_SDK_CONTRACT.md). Changes when the same app plays again.
+  final AppPlayback Function()? playback;
+
+  /// The page asked to end its item (`signage.stopThisItem`).
+  final void Function(int delayMs, bool stopParent)? onStopThisItem;
+
   const WBViewWidget({
     Key? key,
     required this.media,
     required this.onMediaEnd,
     this.onPageReady,
+    this.playback,
+    this.onStopThisItem,
   }) : super(key: key);
 
   @override
@@ -3636,6 +3717,70 @@ class _WBViewWidgetState extends State<WBViewWidget> {
   bool _escalating = false;
   bool _probeWorks = false;
   String? _targetUrl;
+
+  // The web app SDK host for this page (web app pages only).
+  AppSdkHost? _sdkHost;
+  ({double width, double height})? _zoneSize;
+  bool _visible = true;
+  DateTime? _lastPlayStart;
+
+  bool get _isWebAppPage => webAppInstanceIdOf(_resolveTarget()) != null;
+
+  AppPlayback _currentPlayback() =>
+      widget.playback?.call() ?? AppPlayback(startedAt: _createdAt);
+
+  void _attachSdk(InAppWebViewController controller) {
+    final instanceId = webAppInstanceIdOf(_resolveTarget());
+    if (instanceId == null || _sdkHost != null) return;
+    final host = AppSdkHost(
+      instanceId: instanceId,
+      evaluate: (js) {
+        if (!mounted) return;
+        unawaited(controller.evaluateJavascript(source: js).catchError((_) => null));
+      },
+      playback: _currentPlayback,
+      size: () => _zoneSize,
+      visible: () => _visible,
+      stopThisItem: (delayMs, stopParent) =>
+          widget.onStopThisItem?.call(delayMs, stopParent),
+    );
+    controller.addJavaScriptHandler(
+      handlerName: 'SignageXHost',
+      callback: (args) {
+        AppSdkController.instance.onPageMessage(host, args.isNotEmpty ? args.first : null);
+        return null;
+      },
+    );
+    _sdkHost = host;
+    _lastPlayStart = _currentPlayback().startedAt;
+    AppSdkController.instance.register(host);
+  }
+
+  @override
+  void didUpdateWidget(covariant WBViewWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // The same app plays again without a reload (back to back, or moved
+    // from the off-screen preload into its zone): a new playbackInfo.
+    final startedAt = widget.playback?.call().startedAt;
+    if (_sdkHost != null && startedAt != null && startedAt != _lastPlayStart) {
+      final first = _lastPlayStart == _createdAt || oldWidget.playback == null;
+      _lastPlayStart = startedAt;
+      if (first) {
+        _sdkHost!.sendState({'playbackInfo': AppSdkController.instance.playbackInfo(_sdkHost!)});
+      } else {
+        _sdkHost!.restart();
+      }
+    }
+  }
+
+  String _resolveTarget() {
+    if (widget.media.startsWith('http://') || widget.media.startsWith('https://')) {
+      return widget.media;
+    } else if (widget.media.startsWith('/')) {
+      return 'https://$apiHost${widget.media}';
+    }
+    return 'file://${widget.media}';
+  }
   // Timing instrumentation -- neither this widget's own native-control
   // creation time nor the target page's actual load time were logged
   // anywhere before, so a slow/white-screen web app zone gave no way to
@@ -3659,6 +3804,8 @@ class _WBViewWidgetState extends State<WBViewWidget> {
   void dispose() {
     _retryTimer?.cancel();
     _stallTimer?.cancel();
+    final host = _sdkHost;
+    if (host != null) AppSdkController.instance.unregister(host);
     _webViewController?.dispose();
     super.dispose();
   }
@@ -3791,6 +3938,19 @@ class _WBViewWidgetState extends State<WBViewWidget> {
     }
     _targetUrl = targetUrl;
 
+    // Off screen while preloading (an Offstage ancestor), on screen in a
+    // zone: the SDK's `visible`, so apps start their timers when they appear.
+    final offstage =
+        context.findAncestorWidgetOfExactType<Offstage>()?.offstage ?? false;
+    if (_visible == offstage) {
+      _visible = !offstage;
+      final host = _sdkHost;
+      if (host != null) {
+        WidgetsBinding.instance.addPostFrameCallback(
+            (_) => host.sendState({'visible': _visible}));
+      }
+    }
+
     // #region agent log
     _agentDebugLog(
       'campaign_view.dart:WBViewWidget.build',
@@ -3813,15 +3973,40 @@ class _WBViewWidgetState extends State<WBViewWidget> {
         children: [
           if (progress < 1.0) LinearProgressIndicator(value: progress),
           Expanded(
-            child: InAppWebView(
+            child: LayoutBuilder(builder: (context, constraints) {
+              // The zone size the SDK reports (and `sizechanged` on change).
+              if (constraints.hasBoundedWidth && constraints.hasBoundedHeight) {
+                final size = (width: constraints.maxWidth, height: constraints.maxHeight);
+                if (_zoneSize != size) {
+                  final changed = _zoneSize != null;
+                  _zoneSize = size;
+                  final host = _sdkHost;
+                  if (changed && host != null) {
+                    WidgetsBinding.instance.addPostFrameCallback((_) => host.sendState({
+                          'size': {'width': size.width.round(), 'height': size.height.round()}
+                        }));
+                  }
+                }
+              }
+              return InAppWebView(
               key: ValueKey('wbview_${widget.media}'),
               initialUrlRequest:
                   URLRequest(url: WebUri.uri(Uri.parse(targetUrl))),
               initialSettings: InAppWebViewSettings(
                 javaScriptEnabled: true,
               ),
+              // Web app pages get the SignageXHost bridge for the SDK.
+              initialUserScripts: _isWebAppPage
+                  ? UnmodifiableListView([
+                      UserScript(
+                        source: appSdkHostShim,
+                        injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+                      ),
+                    ])
+                  : null,
               onWebViewCreated: (InAppWebViewController controller) {
                 _webViewController = controller;
+                _attachSdk(controller);
                 _debugLog(
                     'WBViewWidget native control created after ${DateTime.now().difference(_createdAt).inMilliseconds}ms (${widget.media})');
               },
@@ -3862,7 +4047,8 @@ class _WBViewWidgetState extends State<WBViewWidget> {
                 _debugLog(
                     'WBViewWidget HTTP error after ${DateTime.now().difference(_createdAt).inMilliseconds}ms: ${errorResponse.statusCode} (${request.url})');
               },
-            ),
+            );
+            }),
           ),
         ],
       ),

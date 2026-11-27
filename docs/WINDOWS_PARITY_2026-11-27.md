@@ -51,19 +51,41 @@ Scaling stays as Windows already did it: one even scale with bars, so circles st
   - **Queue:** plays wait in the app data folder (`content_proof_of_play_queue.json`), which survives restarts and updates. Entries older than 30 days are dropped.
   - **Sending:** over REST every 5 minutes, at 200 entries and on reconnect, with a `client_event_id` per entry and the contract's handling of each response.
 
-## Not done yet (Windows still behind Android)
+### Web apps, plugins and data feeds (second round)
 
-| Gap | Effect | Notes |
-|---|---|---|
-| Plugin runtime (catalogue plugins such as Weather) | Plugins assigned in the CMS do not run on Windows, so they never set attributes. Attributes set by hand in the CMS do work. | Android runs them in a hidden WebView with the `SignageXPlugin` bridge. Windows would need a headless WebView2. |
-| Web app SDK host (`window.signage` calls to the player) | `playbackInfo()`, `triggerInteractivity`, `setAttributes` and the like get no answer from the player. The page itself still runs. | Linux lacks this too. Android has it (`AppSdkController`). |
-| Data feed row cycling in compositions (`rowMode: "all"`) | The backend sends the current value, so bound text shows live data. It does not step through rows on screen. | Android and Linux cycle. |
+- **Web app SDK host** (`lib/services/app_sdk.dart`), as `APP_SDK_CONTRACT.md` describes. Web apps on Windows used to run standalone.
+  - **The bridge:** a small script defines `SignageXHost.postMessage` in web app pages only (`/v1/web-app-instance-offline/...`). The page's SDK sends `hello` through it, and the player answers with `welcome`.
+  - **What `welcome` carries:** the screen, its tags and attributes; the campaign, its tags and duration; the zone size; and `visible`. `visible` is false while the page preloads off screen, and true once it is in its zone.
+  - **Updates the player sends:** `restart` when the same app plays again, a size change, and attribute changes.
+  - **Calls the player handles:**
+    - `stopThisItem` (at most once per playback) and `stopCurrentCampaign`;
+    - `sendEvent`, published as MQTT `app_event`: validated, at most 200 an hour, and queued while offline;
+    - `log` and `getGeoLocation`;
+    - `triggerInteractivity`, which runs the local API triggers;
+    - `setPlayerAttributes`, which stores the values, sends them to the other open apps, and reports `player_attributes` upstream (merged for 5 seconds).
+- **Plugins** (`lib/services/plugins.dart`), as `PLAYER_PLUGIN_CONTRACT.md` describes. Plugins assigned in the CMS used to do nothing on Windows.
+  - **How they run:** each plugin in `{code}/plugins` runs in a hidden WebView2 page with the `SignageXPlugin` bridge (`setAttributes`, `getLocation`, `log`).
+  - **Lifecycle:** new plugins start, removed ones stop, and a changed `version` reloads. Every plugin page is also reloaded once a day.
+  - **Where values go:** the attribute store, so Device Attribute rules use them. They are also reported upstream and shared with web apps.
+  - **Unpair** stops every plugin.
+- **Device Attribute rules now follow Android exactly:**
+  - text compares case-sensitively;
+  - numbers compare as numbers, so "21.5" equals 21.5;
+  - with no value stored, only "empty" matches.
+- **Local API (triggers):**
+  - It now listens on **127.0.0.1:5544**, as the CMS documents and Android does. It used to listen on port 5757 on every network interface.
+  - Port 5757 still works, on 127.0.0.1 only, for existing local scripts.
+  - A value now also matches as a regular expression, as the CMS describes.
+- **Data feeds in compositions:** text and images bound to a feed cycle through the feed's rows (all rows, matching rows, or a fixed row; by step and interval) and refresh every 60 seconds. This was ported from Linux, which follows Android.
 
-None of these needs a backend or CMS change.
+## Still different from Android
+
+- **Scaling:** Windows fits a layout with one even scale and bars. Android and Linux stretch it. Say if Windows should stretch too.
+- **Optional SDK methods:** the "later phase" methods (`playbackLoops`, TTS, LEDs, serial, brightness and volume) are not offered. They are not in `methods`, so apps know they are missing.
 
 ## Tests
 
-- **Automated:** `flutter test` with Flutter 3.47.4 (the CI pin) gives **150 passed**, against 104 before. The new tests are in `test/windows_parity_test.dart`, `test/content_pop_test.dart`, `test/web_stall_policy_test.dart` and `test/web_page_retry_test.dart`.
+- **Automated:** `flutter test` with Flutter 3.47.4 (the CI pin) gives **161 passed**, against 104 before. The new tests are in `test/windows_parity_test.dart`, `test/windows_sdk_plugins_test.dart`, `test/content_pop_test.dart`, `test/web_stall_policy_test.dart` and `test/web_page_retry_test.dart`.
 - **Analyzer:** `dart analyze lib` reports no errors, with the same warning count as before.
 - **Device:** this was not tested on a Windows screen. This machine has no Visual Studio C++ build tools.
 
@@ -82,6 +104,11 @@ None of these needs a backend or CMS change.
 11. Book an ad with 4 plays per hour. It plays about every 15 minutes, not every loop.
 12. Play images and videos for 10 minutes, wait 5 minutes, and generate a content report for today. The Windows screen's plays appear.
 13. Point a web app at a page that never loads. It retries, and the Events tab shows the retry line.
+14. Add the SDK test app (APP_SDK_CONTRACT.md section 12) to a zone. `playbackInfo` shows the screen name and tags and the campaign name and tags. Its zone size and "visible" are right, and `stopThisItem` moves the zone on.
+15. Assign a Weather plugin to the screen. Within its refresh time the Plugins tab shows its values, and a Device Attribute rule on `temperature` follows it.
+16. A web app calls `signage.setPlayerAttributes({promo: 'on'})`. Another web app on screen sees the change, and the Plugins tab shows it.
+17. On the screen itself, run `curl http://127.0.0.1:5544/trigger/<value>`. The matching trigger fires, and the old port 5757 still works locally.
+18. Bind a composition text element to a data feed with "all rows", step 1 and 5 s. It cycles through the rows.
 
 ## How to release
 

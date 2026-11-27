@@ -193,6 +193,10 @@ class Campaign {
 
   bool get isOnDemand => (playMode ?? '').toLowerCase() == 'on_demand';
 
+  /// The campaign's own tags (`campaign_tags`), for web apps'
+  /// `signage.playbackInfo().campaign.tags`.
+  List<String>? campaignTags;
+
   Campaign({
     this.playbackType,
     this.campaignId,
@@ -205,6 +209,7 @@ class Campaign {
     this.isPaused,
     this.playerTags,
     this.playMode,
+    this.campaignTags,
   });
 
   /// Full multi-zone layouts published with `composition_*` campaign id.
@@ -248,6 +253,10 @@ class Campaign {
               })(),
         canvas: Resolution.tryFromJson(json["canvas"]),
         playMode: json["play_mode"]?.toString(),
+        campaignTags: json["campaign_tags"] is List
+            ? List<String>.from(
+                (json["campaign_tags"] as List).map((x) => x.toString()))
+            : null,
         campaignSchedule: json["campaign_schedule"] == null
             ? null
             : CampaignSchedule.fromJson(json["campaign_schedule"]),
@@ -268,6 +277,7 @@ class Campaign {
         "resolution": resolution?.toJson(),
         "canvas": canvas?.toJson(),
         "play_mode": playMode,
+        "campaign_tags": campaignTags,
         "campaign_schedule": campaignSchedule?.toJson(),
         "campaign_settings": campaignSettings?.toJson(),
         "zones": zones == null
@@ -488,6 +498,10 @@ class MediaItem {
   /// hourly play cap. See AdFrequencyPolicy.
   List<Map>? adScheduleRules;
 
+  /// A composition element bound to a data feed (properties.dataFeed): its
+  /// value cycles through the feed's rows on screen (see FeedBound).
+  Map<String, dynamic>? dataFeed;
+
   MediaItem({
     this.settings,
     this.schedule,
@@ -498,6 +512,7 @@ class MediaItem {
     this.id,
     this.itemId,
     this.adScheduleRules,
+    this.dataFeed,
   });
 
   /// Reads SignageX layout blob from media root or `settings.composition`.
@@ -1101,6 +1116,9 @@ class MediaItem {
       mediaUrl: mediaUrl,
       settings: settings,
       schedule: Schedule(alwaysPlay: true),
+      dataFeed: propMap['dataFeed'] is Map
+          ? Map<String, dynamic>.from(propMap['dataFeed'] as Map)
+          : null,
     );
   }
 
@@ -2298,6 +2316,7 @@ List<Campaign> _mergeCompositionPlaceholders(List<Campaign> campaigns) {
       canvas: campaign.canvas,
       playerTags: campaign.playerTags,
       playMode: campaign.playMode,
+      campaignTags: campaign.campaignTags,
       campaignSchedule: campaign.campaignSchedule,
       campaignSettings: campaign.campaignSettings,
       zones: updatedZones,

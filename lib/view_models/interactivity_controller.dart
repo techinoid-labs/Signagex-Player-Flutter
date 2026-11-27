@@ -13,7 +13,12 @@ import 'package:digital_signage/utils/time_range_utils.dart';
 /// (Windows, macOS, the Chromium player's own server), so one URL shape
 /// works everywhere: http://<player-ip>:5757/<anything containing the
 /// configured text>.
-const int interactivityLocalApiPort = 5757;
+/// The local API port the CMS documents (and Android uses): 127.0.0.1:5544.
+const int interactivityLocalApiPort = 5544;
+
+/// The port older Windows builds listened on, kept so scripts already
+/// written against it keep working.
+const int interactivityLegacyLocalApiPort = 5757;
 
 /// Runs the interactivities the CMS sends in `create_interactivity`.
 ///
@@ -294,18 +299,35 @@ class InteractivityController {
     if (_server != null || _serverStarting) return;
     _serverStarting = true;
     try {
+      // Loopback only, as the CMS says ("only reachable from the screen
+      // itself") and as on Android. It used to listen on every network
+      // interface, on a port the CMS does not mention.
       final server = await HttpServer.bind(
-        InternetAddress.anyIPv4,
+        InternetAddress.loopbackIPv4,
         interactivityLocalApiPort,
         shared: true,
       );
       _server = server;
-      log('local API listening on port $interactivityLocalApiPort');
+      log('local API listening on 127.0.0.1:$interactivityLocalApiPort');
       server.listen(
         (request) => unawaited(_handleRequest(request)),
         onError: (Object error) => log('local API server error: $error'),
         cancelOnError: false,
       );
+      try {
+        final legacy = await HttpServer.bind(
+          InternetAddress.loopbackIPv4,
+          interactivityLegacyLocalApiPort,
+          shared: true,
+        );
+        legacy.listen(
+          (request) => unawaited(_handleRequest(request)),
+          onError: (Object error) => log('local API (legacy port) error: $error'),
+          cancelOnError: false,
+        );
+      } catch (error) {
+        log('local API legacy port $interactivityLegacyLocalApiPort unavailable: $error');
+      }
     } catch (error) {
       log('local API could not listen on port $interactivityLocalApiPort: '
           '$error -- retrying in 30s');
@@ -340,14 +362,8 @@ class InteractivityController {
       } catch (_) {
         decoded = raw;
       }
-      final fired = <String>[];
-      for (final it in _items) {
-        final matches = it.localApi
-            .any((api) => raw.contains(api) || decoded.contains(api));
-        if (matches && _fire(it, 'local_api ${request.method} $raw')) {
-          fired.add(it.name);
-        }
-      }
+      final fired = fireLocalApi(raw,
+          alsoMatch: decoded, condition: 'local_api ${request.method} $raw');
       log('local API ${request.method} $raw -> '
           '${fired.isEmpty ? "no match" : "fired $fired"}');
 
@@ -363,6 +379,23 @@ class InteractivityController {
         await response.close();
       } catch (_) {}
     }
+  }
+
+  /// Fires every trigger whose local API value [value] matches: the call
+  /// contains the value, or matches it as a regular expression (what the CMS
+  /// describes). Used by the HTTP server and by web apps'
+  /// `signage.triggerInteractivity`. Returns the names that fired.
+  List<String> fireLocalApi(String value, {String? alsoMatch, String? condition}) {
+    final fired = <String>[];
+    for (final it in _items) {
+      final matches = it.localApi.any((api) =>
+          localApiMatches(api, value) ||
+          (alsoMatch != null && localApiMatches(api, alsoMatch)));
+      if (matches && _fire(it, condition ?? 'local_api $value')) {
+        fired.add(it.name);
+      }
+    }
+    return fired;
   }
 
   // -- Gate --
@@ -670,4 +703,16 @@ class _Playback {
     required this.duration,
     this.onTop = false,
   });
+}
+
+/// A configured local API value matches a call when the call contains it, or
+/// when it is a regular expression the call matches.
+bool localApiMatches(String configured, String call) {
+  if (configured.isEmpty) return false;
+  if (call.contains(configured)) return true;
+  try {
+    return RegExp(configured).hasMatch(call);
+  } catch (_) {
+    return false;
+  }
 }

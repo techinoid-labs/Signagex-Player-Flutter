@@ -44,6 +44,19 @@ class PlayerAttributes {
   /// Called after any change (restrictions re-checked by the player).
   void Function()? onChanged;
 
+  /// Told which keys changed (plain values; null = removed). Open web apps
+  /// get these as a `state` message (APP_SDK_CONTRACT.md section 9).
+  final List<void Function(Map<String, Object?> changed, {String? except})> listeners = [];
+
+  void _notify(Map<String, Object?> changed, {String? except}) {
+    if (changed.isEmpty) return;
+    for (final l in List.of(listeners)) {
+      try {
+        l(changed, except: except);
+      } catch (_) {}
+    }
+  }
+
   /// Ported from the Linux player; kept in the app's data folder on Windows
   /// (outside the install folder, so an update does not wipe it).
   Future<void> load({Directory? directory}) async {
@@ -75,7 +88,7 @@ class PlayerAttributes {
   /// newer `updated_at`; delete every key in `removed`. Returns true if changed.
   bool applyFromCms(Object? data) {
     if (data is! Map) return false;
-    var changed = false;
+    final diff = <String, Object?>{};
     final attrs = data['attrs'];
     if (attrs is Map) {
       attrs.forEach((k, v) {
@@ -85,19 +98,22 @@ class PlayerAttributes {
         final mine = values[key];
         if (mine == null || incoming.updatedAt.isAfter(mine.updatedAt)) {
           values[key] = _clip(incoming);
-          changed = true;
+          diff[key] = values[key]!.value;
         }
       });
     }
     final removed = data['removed'];
     if (removed is List) {
       for (final k in removed) {
-        if (values.remove('$k') != null) changed = true;
+        if (values.remove('$k') != null) diff['$k'] = null;
       }
     }
     _enforceCap();
-    if (changed) _changed();
-    return changed;
+    if (diff.isNotEmpty) {
+      _changed();
+      _notify(diff);
+    }
+    return diff.isNotEmpty;
   }
 
   /// A plugin page's setAttributes: returns the accepted plain values (what
@@ -114,16 +130,25 @@ class PlayerAttributes {
       accepted[key] = a.value;
     });
     _enforceCap();
-    if (accepted.isNotEmpty) _changed();
+    if (accepted.isNotEmpty) {
+      _changed();
+      // The calling page has already updated itself.
+      _notify(accepted, except: instanceId);
+    }
     return accepted;
   }
 
   /// Unpair / account_deleted.
   void clear() {
     if (values.isEmpty) return;
+    final gone = {for (final k in values.keys) k: null};
     values.clear();
     _changed();
+    _notify(gone);
   }
+
+  /// Plain values of every stored attribute (the web app `welcome`).
+  Map<String, Object> plainValues() => values.map((k, v) => MapEntry(k, v.value));
 
   AttrValue _clip(AttrValue a) => a.value is String && (a.value as String).length > maxText
       ? AttrValue((a.value as String).substring(0, maxText), a.updatedAt, a.source)
@@ -168,44 +193,57 @@ class PlayerAttributes {
   bool matches(String? operator, List<String>? args) =>
       evaluate(operator, args, (key) => values[key]?.value);
 
+  /// Same rules as the Android player (RestrictionEngine
+  /// evaluateAttributeRestriction, PLAYER_PLUGIN_CONTRACT.md section 4):
+  /// numbers compare numerically when both sides parse, otherwise as
+  /// case-sensitive text; booleans as "true"/"false". With no value stored
+  /// only `empty` matches, so a "play only when" rule waits for a value.
   static bool evaluate(String? operator, List<String>? args, Object? Function(String key) lookup) {
-    if (args == null || args.isEmpty) return true; // not evaluable: pass, like other unknowns
-    final op = (operator ?? '').toLowerCase().replaceAll(RegExp(r'[-_\s]'), '');
-    final stored = lookup(args[0]);
-    final present = stored != null && '$stored'.isNotEmpty;
-    final operands = args.sublist(1);
-    double? n(Object? v) => v is num ? v.toDouble() : double.tryParse('${v ?? ''}');
+    final key = (args == null || args.isEmpty) ? '' : args.first.trim();
+    if (key.isEmpty) return true; // no key: not evaluable
+    final operands = args!.sublist(1);
+    final stored = lookup(key);
+    final String? value = stored == null
+        ? null
+        : stored is List
+            ? stored.join(',')
+            : '$stored';
+    final op = (operator ?? '').trim().toLowerCase().replaceAll('_', '-');
+    double? num(String? s) => s == null ? null : double.tryParse(s.trim());
+    bool equalsOperand(String operand) {
+      final a = num(value), b = num(operand);
+      return (a != null && b != null) ? a == b : value == operand;
+    }
+
+    final first = operands.isEmpty ? null : operands.first;
     switch (op) {
       case 'empty':
-      case 'isempty':
-        return !present;
-      case 'notempty':
-      case 'isnotempty':
-        return present;
-    }
-    if (!present || operands.isEmpty) return false;
-    final text = '$stored';
-    switch (op) {
+        return value == null;
+      case 'not-empty':
+        return value != null;
       case 'is':
-        return text.toLowerCase() == operands[0].toLowerCase();
-      case 'isnot':
-        return text.toLowerCase() != operands[0].toLowerCase();
+        return value != null && first != null && equalsOperand(first);
+      case 'is-not':
+        return value != null && first != null && !equalsOperand(first);
       case 'contains':
-        return text.toLowerCase().contains(operands[0].toLowerCase());
-      case 'notcontains':
-      case 'doesnotcontain':
-        return !text.toLowerCase().contains(operands[0].toLowerCase());
-      case 'greaterthan':
-        final a = n(stored), b = n(operands[0]);
-        return a != null && b != null && a > b;
-      case 'lessthan':
-        final a = n(stored), b = n(operands[0]);
-        return a != null && b != null && a < b;
-      case 'isbetween':
-        if (operands.length < 2) return false;
-        final a = n(stored), lo = n(operands[0]), hi = n(operands[1]);
-        return a != null && lo != null && hi != null && lo <= a && a <= hi;
+        return value != null && first != null && value.contains(first);
+      case 'not-contains':
+        return value != null && first != null && !value.contains(first);
+      case 'greater-than':
+        final v = num(value), o = num(first);
+        return v != null && o != null && v > o;
+      case 'less-than':
+        final v = num(value), o = num(first);
+        return v != null && o != null && v < o;
+      case 'is-between':
+        final v = num(value);
+        final lo = num(operands.isNotEmpty ? operands[0] : null);
+        final hi = num(operands.length > 1 ? operands[1] : null);
+        if (v == null || lo == null || hi == null) return false;
+        final low = lo < hi ? lo : hi, high = lo < hi ? hi : lo;
+        return v >= low && v <= high;
+      default:
+        return true; // unknown operator: ignored, as on Android
     }
-    return true; // unknown operator: pass, like the other restriction types
   }
 }

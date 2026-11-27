@@ -263,14 +263,20 @@ void main() {
     });
   });
   group('device attributes (player_attribute rules)', () {
-    test('operators', () {
-      Object? lookup(String k) => const {'temp': 31, 'mode': 'Promo'}[k];
+    test('operators follow Android (case-sensitive text, numbers as numbers)', () {
+      Object? lookup(String k) => const {'temp': 21.5, 'mode': 'promo', 'flag': true}[k];
       expect(PlayerAttributes.evaluate('is', ['mode', 'promo'], lookup), isTrue);
+      expect(PlayerAttributes.evaluate('is', ['mode', 'Promo'], lookup), isFalse);
+      expect(PlayerAttributes.evaluate('is', ['temp', '21.50'], lookup), isTrue);
+      expect(PlayerAttributes.evaluate('is', ['flag', 'true'], lookup), isTrue);
       expect(PlayerAttributes.evaluate('is-not', ['mode', 'promo'], lookup), isFalse);
-      expect(PlayerAttributes.evaluate('greater-than', ['temp', '30'], lookup), isTrue);
-      expect(PlayerAttributes.evaluate('is-between', ['temp', '10', '20'], lookup), isFalse);
-      expect(PlayerAttributes.evaluate('is-empty', ['missing'], lookup), isTrue);
-      expect(PlayerAttributes.evaluate('is', ['missing', 'x'], lookup), isFalse);
+      expect(PlayerAttributes.evaluate('greater-than', ['temp', '20'], lookup), isTrue);
+      expect(PlayerAttributes.evaluate('is-between', ['temp', '30', '10'], lookup), isTrue);
+      expect(PlayerAttributes.evaluate('empty', ['missing'], lookup), isTrue);
+      expect(PlayerAttributes.evaluate('not-empty', ['missing'], lookup), isFalse);
+      // No value yet: only "empty" matches, so a "play only when" rule waits.
+      expect(PlayerAttributes.evaluate('is-not', ['missing', 'x'], lookup), isFalse);
+      expect(PlayerAttributes.evaluate('contains', ['missing', 'x'], lookup), isFalse);
     });
 
     test('CMS values: newer wins, removed keys go, and they survive a restart', () async {

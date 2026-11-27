@@ -47,6 +47,8 @@ import '../services/content_pop.dart';
 import '../services/now_playing.dart';
 import '../services/on_demand_state.dart';
 import '../services/player_attributes.dart';
+import '../services/app_sdk.dart';
+import '../services/plugins.dart';
 import '../utils/ad_frequency.dart';
 import '../utils/restriction_rules.dart';
 import '../services/mqtt_client_service.dart';
@@ -253,6 +255,7 @@ class MqttViewModel extends ChangeNotifier {
     unawaited(PlayerAttributes.instance.load());
     unawaited(_restoreContentUpdateInterval());
     unawaited(AdPlayCounter.instance.load());
+    _wireAppSdk();
 
     fetchAllInfo();
     _populateAppVersion();
@@ -3231,6 +3234,42 @@ EOF
   /// Last resort of the frozen web page watchdog.
   Future<void> rebootForFrozenContent() => deviceSettings.rebootDeviceForWindows();
 
+  /// The web app SDK host and plugins need these from the player.
+  void _wireAppSdk() {
+    AppSdkController.instance.env = AppSdkEnvironment(
+      playerId: () => _devicePlayerId ?? '',
+      playerName: () => _devicePlayerName.isEmpty ? '' : _devicePlayerName.first,
+      playerVersion: () =>
+          '${devicesinfo["player_version"] ?? ''}'.replaceFirst('Version: ', ''),
+      playerTags: () => List<String>.from(_devicePlayerTags),
+      location: () {
+        final lat = devicesinfo['latitude'];
+        final lng = devicesinfo['longitude'];
+        if (lat is! num || lng is! num || (lat == 0 && lng == 0)) return null;
+        return {'lat': lat.toDouble(), 'lng': lng.toDouble(), 'src': 'gps'};
+      },
+      publish: (message) {
+        if (topic.isEmpty) return;
+        _mqttClientService.publish(topic, jsonEncode(message), retain: false);
+      },
+      connected: () => topic.isNotEmpty && _mqttClientService.isConnected,
+      stopCurrentCampaign: stopCurrentCampaign,
+      triggerLocalApi: (value, params) =>
+          interactivity.fireLocalApi(value, condition: 'local_api app $value').isNotEmpty,
+    );
+  }
+
+  /// `signage.stopCurrentCampaign` (and `stopThisItem` with its campaign):
+  /// the rotation moves on to the next item now.
+  void stopCurrentCampaign() {
+    if (_state != MqttState.campaignScreen) return;
+    _debugLog('stopCurrentCampaign requested by a web app');
+    _timerOfCampaign?.cancel();
+    _updateIndexForCampain();
+  }
+
+  String? _devicePlayerId;
+
   DateTime? _lastPlaybackRequestAt;
 
   // Player Configuration -> Connectivity -> "Content update interval": the
@@ -3543,7 +3582,9 @@ EOF
     // we publish it on.
     if (jsonObj["action"] == "content_synced" ||
         jsonObj["action"] == "request_playback" ||
-        jsonObj["action"] == NowPlaying.action) return;
+        jsonObj["action"] == NowPlaying.action ||
+        jsonObj["action"] == "app_event" ||
+        jsonObj["action"] == "player_attributes") return;
 
     final action = jsonObj["action"];
     try {
@@ -3784,6 +3825,9 @@ EOF
           }));
     } else if (jsonObj["action"] == "action click") {
       print(" i am in action  click");
+    } else if (jsonObj["action"] == "publish_player_plugins") {
+      // {code}/plugins (retained): the complete list of plugins to run.
+      await PluginRunner.instance.update(jsonObj["data"]);
     } else if (jsonObj["action"] == "update_player_attributes") {
       // {code}/attrs (retained) and live changes from the CMS.
       await PlayerAttributes.instance.load();
@@ -4040,8 +4084,9 @@ EOF
       // prefs.clear() alone left the campaign playing from memory and its
       // files on disk, so a re-paired screen came back showing it.
       await _wipeContent('action_delete');
-      // Unpaired: the old pairing's attribute values go with it.
+      // Unpaired: the old pairing's attribute values and plugins go with it.
       PlayerAttributes.instance.clear();
+      await PluginRunner.instance.stopAll();
       SharedPreferences prefs = await SharedPreferences.getInstance();
       prefs.clear();
       await _checkPairingStatus();
@@ -5057,6 +5102,8 @@ EOF
     try {
       final data = response['data'];
       if (data is Map) {
+        final id = data['id']?.toString();
+        if (id != null && id.isNotEmpty) _devicePlayerId = id;
         // The pairing response carries the screen's attributes too (attrs).
         unawaited(PlayerAttributes.instance
             .load()
