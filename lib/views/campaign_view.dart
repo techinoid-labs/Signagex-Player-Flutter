@@ -1040,6 +1040,14 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
   int _currentMediaIndex = 0;
   Timer? _timer;
 
+  /// The item at this index was skipped (its rules, the campaign's rules, an
+  /// ad's window or cap): the zone shows nothing for it, never the item.
+  int? _skippedIndex;
+
+  /// Items skipped one after another; once every item was, the zone waits
+  /// before looking again instead of spinning.
+  int _skipsInARow = 0;
+
   // Content proof of play: the image/video on screen now, and the timer that
   // counts a single-item zone's plays (such a zone never moves on).
   _ContentPlay? _contentPlay;
@@ -1247,6 +1255,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
 
   void _resetState() {
     _currentMediaIndex = 0;
+    _skippedIndex = null;
+    _skipsInARow = 0;
     _timer?.cancel();
     _adPlaybackSessionKey = null;
     _adProofReported = false;
@@ -1578,6 +1588,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         '$magenta═══════════════════════════════════════════════════════════$reset');
 
     if (shouldPlay) {
+      _skippedIndex = null;
+      _skipsInARow = 0;
       final effectiveDuration = _effectiveMediaDurationSeconds(currentMedia);
       _itemStartedAt = DateTime.now();
       _itemSeconds = effectiveDuration;
@@ -2120,9 +2132,20 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
   // 50+ minutes straight on an ad slot with no creative assigned yet,
   // starving the rest of the app (including other zones' WebViews/videos)
   // of event-loop time.
+  /// Moves past the current item without showing it.
+  ///
+  /// The zone used to wait 3 seconds with the skipped item on screen, so an
+  /// item its rules (device tags, dates, times...) ruled out still showed for
+  /// 3 seconds every round, and every skip held up the items after it. Now
+  /// the next item starts at once, as on Android; only when every item was
+  /// skipped in a row does the zone wait [delay] (blank) before looking again.
   void _skipMediaAfterDelay({Duration delay = const Duration(seconds: 3)}) {
     _timer?.cancel();
-    _timer = Timer(delay, () {
+    _finishContentPlay();
+    _skippedIndex = _currentMediaIndex;
+    _skipsInARow++;
+    final wait = _skipsInARow >= widget.mediaItems.length ? delay : Duration.zero;
+    _timer = Timer(wait, () {
       if (!mounted) return;
       _onMediaEnd();
     });
@@ -2259,6 +2282,11 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
     if (_currentMediaIndex < 0 ||
         _currentMediaIndex >= widget.mediaItems.length) {
       _currentMediaIndex = 0;
+    }
+
+    // Skipped (rules, window, cap): it must not appear, not even for a moment.
+    if (_skippedIndex == _currentMediaIndex) {
+      return const ColoredBox(color: Color(0xFF000000), child: SizedBox.expand());
     }
 
     MediaItem currentMedia = _resolvedMediaAt(_currentMediaIndex);
