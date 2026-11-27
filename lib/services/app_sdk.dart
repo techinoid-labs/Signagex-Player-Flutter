@@ -183,10 +183,12 @@ class AppSdkController {
       case 'hello':
         host._welcomed = true;
         host.post(welcome(host));
+        _log('welcome sent to app ${host.instanceId}');
         return;
       case 'call':
         final args = msg['args'] is List ? msg['args'] as List : const [];
         final id = msg['id'] is num ? (msg['id'] as num).toInt() : null;
+        _log('app ${host.instanceId} called ${msg['method']}');
         try {
           _onCall(host, '${msg['method']}', args, id);
         } catch (e) {

@@ -160,6 +160,8 @@ class ContentProofOfPlay {
         return;
       }
       _handleResponse(batch, response);
+      _log('sent ${batch.length} entr${batch.length == 1 ? 'y' : 'ies'}: HTTP ${response.statusCode}, '
+          '${_queue.length} still queued');
       _clearInFlight(batch);
       await _save();
     } finally {

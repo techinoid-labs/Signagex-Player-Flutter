@@ -892,6 +892,23 @@ Size layoutArea(BoxConstraints constraints, BuildContext context) {
   );
 }
 
+/// Whether two zone item lists hold the same items.
+///
+/// Compared by content, not by list identity: nested zones are given a
+/// freshly built list on every rebuild of their parent, so the identity check
+/// restarted every nested campaign's zones from their first item whenever the
+/// screen rebuilt (every few seconds, on any status update). A real change
+/// (a republish with other items or settings) still differs and restarts.
+bool sameMediaItems(List<MediaItem> a, List<MediaItem> b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (identical(a[i], b[i])) continue;
+    if (jsonEncode(a[i].toJson()) != jsonEncode(b[i].toJson())) return false;
+  }
+  return true;
+}
+
 /// An image or video being counted for content proof of play.
 class _ContentPlay {
   _ContentPlay(this.media, this.startedAt, this.expectedSeconds);
@@ -1195,7 +1212,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
   void didUpdateWidget(covariant VideoPlaylistWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.campaignId != widget.campaignId ||
-        oldWidget.mediaItems != widget.mediaItems ||
+        !sameMediaItems(oldWidget.mediaItems, widget.mediaItems) ||
         oldWidget.zoneId != widget.zoneId ||
         oldWidget.campaignCanPlay != widget.campaignCanPlay) {
       if (!widget.campaignCanPlay && oldWidget.campaignCanPlay) {}
@@ -2575,7 +2592,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
     // mqtt_view_model.dart for the matching fix on the download side.
     final remoteUrl = Uri.encodeFull((effectiveStickerUrl.startsWith('/') &&
             !effectiveStickerUrl.startsWith('//'))
-        ? 'https://$apiHost$effectiveStickerUrl'
+        ? '$apiOrigin$effectiveStickerUrl'
         : effectiveStickerUrl);
 
     return SizedBox.expand(
@@ -3461,7 +3478,7 @@ class _StickerHtmlWidgetState extends State<StickerHtmlWidget> {
     if ((widget.svgUrl.startsWith('/_next') ||
             widget.svgUrl.startsWith('/static')) &&
         !widget.svgUrl.startsWith('http')) {
-      return (url: 'https://$apiHost${widget.svgUrl}', path: null);
+      return (url: '$apiOrigin${widget.svgUrl}', path: null);
     }
     String path = widget.svgUrl;
     if (widget.svgUrl.startsWith('file://')) {
@@ -3587,7 +3604,7 @@ class _SvgFileWidgetState extends State<SvgFileWidget> {
     if ((widget.svgUrl.startsWith('/_next') ||
             widget.svgUrl.startsWith('/static')) &&
         !widget.svgUrl.startsWith('http')) {
-      return (url: 'https://$apiHost${widget.svgUrl}', path: null);
+      return (url: '$apiOrigin${widget.svgUrl}', path: null);
     }
     String path = widget.svgUrl;
     if (widget.svgUrl.startsWith('file://')) {
@@ -3770,7 +3787,7 @@ class _WBViewWidgetState extends State<WBViewWidget> {
     if (widget.media.startsWith('http://') || widget.media.startsWith('https://')) {
       return widget.media;
     } else if (widget.media.startsWith('/')) {
-      return 'https://$apiHost${widget.media}';
+      return '$apiOrigin${widget.media}';
     }
     return 'file://${widget.media}';
   }
@@ -3925,7 +3942,7 @@ class _WBViewWidgetState extends State<WBViewWidget> {
         widget.media.startsWith('https://')) {
       targetUrl = widget.media;
     } else if (widget.media.startsWith('/')) {
-      targetUrl = 'https://$apiHost${widget.media}';
+      targetUrl = '$apiOrigin${widget.media}';
     } else {
       targetUrl = 'file://${widget.media}';
     }

@@ -2361,7 +2361,7 @@ EOF
     if (trimmed.startsWith('/') &&
         !trimmed.startsWith('http://') &&
         !trimmed.startsWith('https://')) {
-      fullUrl = 'https://$apiHost$trimmed';
+      fullUrl = '$apiOrigin$trimmed';
       print('Converting relative path to full URL: $trimmed -> $fullUrl');
     }
 

@@ -11,6 +11,7 @@ import 'package:win32/win32.dart' as win32;
 import '../services/mqtt_client_service.dart';
 import '../utils/debug_log.dart' as debug;
 import '../utils/zone_canvas.dart' show playbackAreaSize;
+import '../services/plugins.dart' show PluginLayer;
 import '../view_models/mqtt_view_model.dart';
 import '../view_models/system_apply_settings_vm.dart';
 import '../views/campaign_view.dart';
@@ -100,6 +101,14 @@ class _MqttProviderState extends State<MqttProvider> {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
+                  // Player plugins: hidden 1x1 pages, under everything.
+                  const Positioned(
+                    left: 0,
+                    top: 0,
+                    width: 1,
+                    height: 1,
+                    child: PluginLayer(),
+                  ),
                   // A scheduled kiosk campaign covers signage (which keeps
                   // running offstage underneath).
                   KioskSurface(
