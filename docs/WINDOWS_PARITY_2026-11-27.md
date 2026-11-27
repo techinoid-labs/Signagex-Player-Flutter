@@ -78,6 +78,18 @@ Scaling stays as Windows already did it: one even scale with bars, so circles st
   - A value now also matches as a regular expression, as the CMS describes.
 - **Data feeds in compositions:** text and images bound to a feed cycle through the feed's rows (all rows, matching rows, or a fixed row; by step and interval) and refresh every 60 seconds. This was ported from Linux, which follows Android.
 
+### Audit against what was verified on Android (third round)
+
+The payloads the backend sends for the cases tested on Android were fed to the Windows parser (`test/windows_payload_test.dart`):
+- items inside a playlist with device-tag rules;
+- a web app, a composition and a nested campaign inside a playlist;
+- the same playlist placed in a campaign zone.
+
+Two bugs came out of it, both fixed:
+
+- **A composition inside a playlist or a campaign zone also played on its own.** It was added to the screen's main loop and shown full screen between campaigns. Now only compositions the backend lists separately are added; a nested one plays only where it was placed. **Linux has the same bug** (`_appendMissingStandaloneCompositions` in `compaign_model.dart` is given every composition found). That fix belongs on the Linux branch.
+- **Rebuilt items lost the newer fields.** Items rebuilt while compositions were merged in kept only their basic fields, dropping `canvas`, `item_id`, the ad rules and the feed binding. `MediaItem.copyWith` now keeps everything.
+
 ## Still different from Android
 
 - **Scaling:** Windows fits a layout with one even scale and bars. Android and Linux stretch it. Say if Windows should stretch too.
@@ -85,7 +97,7 @@ Scaling stays as Windows already did it: one even scale with bars, so circles st
 
 ## Tests
 
-- **Automated:** `flutter test` with Flutter 3.47.4 (the CI pin) gives **161 passed**, against 104 before. The new tests are in `test/windows_parity_test.dart`, `test/windows_sdk_plugins_test.dart`, `test/content_pop_test.dart`, `test/web_stall_policy_test.dart` and `test/web_page_retry_test.dart`.
+- **Automated:** `flutter test` with Flutter 3.47.4 (the CI pin) gives **164 passed**, against 104 before. The new tests are in `test/windows_parity_test.dart`, `test/windows_sdk_plugins_test.dart`, `test/windows_payload_test.dart`, `test/content_pop_test.dart`, `test/web_stall_policy_test.dart` and `test/web_page_retry_test.dart`.
 - **Analyzer:** `dart analyze lib` reports no errors, with the same warning count as before.
 - **Device:** this was not tested on a Windows screen. This machine has no Visual Studio C++ build tools.
 
