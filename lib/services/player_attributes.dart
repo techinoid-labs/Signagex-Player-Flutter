@@ -164,16 +164,18 @@ class PlayerAttributes {
     }
     if (!present || operands.isEmpty) return false;
     final text = '$stored';
+    // Compared with case, as on Android and Windows: the same rule must give
+    // the same answer on every player.
     switch (op) {
       case 'is':
-        return text.toLowerCase() == operands[0].toLowerCase();
+        return text == operands[0];
       case 'isnot':
-        return text.toLowerCase() != operands[0].toLowerCase();
+        return text != operands[0];
       case 'contains':
-        return text.toLowerCase().contains(operands[0].toLowerCase());
+        return text.contains(operands[0]);
       case 'notcontains':
       case 'doesnotcontain':
-        return !text.toLowerCase().contains(operands[0].toLowerCase());
+        return !text.contains(operands[0]);
       case 'greaterthan':
         final a = n(stored), b = n(operands[0]);
         return a != null && b != null && a > b;
