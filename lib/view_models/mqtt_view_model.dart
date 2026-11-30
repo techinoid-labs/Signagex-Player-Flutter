@@ -1913,7 +1913,11 @@ EOF
 
             Map<String, dynamic> errorLog = {
               "action": "player_logs",
-              "log": "Download Playlist",
+              // What failed and what happens next, readable in the CMS events
+              // tab. It said only "Download Playlist".
+              "log": "A file in playlist \"${playlist.name}\" could not be "
+                  "downloaded: ${_readableFileName(mediaUrl)}. The screen tries "
+                  "again at the next update.",
               "name":
                   "Player ${deviceInfo?["hardware_details"]["model"] ?? ""}",
               "type": "error",
@@ -2194,7 +2198,10 @@ EOF
             'download failed: ${Uri.tryParse(originalUrl)?.pathSegments.lastOrNull ?? originalUrl} ($error)');
         Map<String, dynamic> sendLog = {
           "action": "player_logs",
-          "log": "Download Campaign",
+          // It said only "Download Campaign".
+          "log": "A file could not be downloaded: ${_readableFileName(originalUrl)}. "
+              "The screen plays it from the network meanwhile and tries the "
+              "download again at the next update.",
           "name": "Player ${deviceInfo?["hardware_details"]["model"] ?? ""}",
           "type": "error",
           "date_time": DateTime.now().toIso8601String(),
@@ -3218,6 +3225,16 @@ EOF
   // so a tap or key that reaches two listeners can't fire a trigger twice.
   /// A line in the CMS Events tab (player_logs). The backend's screen health
   /// reads some of them (a frozen web page, see WBViewWidget).
+  /// A media file's name for a log line people read: the last part of its
+  /// URL, decoded, without the id prefixes storage adds.
+  static String _readableFileName(String url) {
+    final last = Uri.tryParse(url)?.pathSegments.lastOrNull ?? url;
+    final decoded = Uri.decodeComponent(last);
+    final cleaned = decoded.replaceFirst(
+        RegExp(r'^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}-?)+'), '');
+    return cleaned.trim().isEmpty ? 'a media file' : '"${cleaned.trim()}"';
+  }
+
   void reportPlayerLog(String message, String type) {
     if (topic.isEmpty) return;
     _mqttClientService.publish(
