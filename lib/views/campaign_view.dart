@@ -23,6 +23,8 @@ import 'package:digital_signage/models/compaign_model.dart';
 import 'package:digital_signage/utils/log_format.dart';
 import 'package:digital_signage/utils/zone_canvas.dart';
 import 'package:digital_signage/utils/media_items.dart';
+import 'package:digital_signage/utils/ad_frequency.dart';
+import '../services/app_sdk.dart' show AppPlayback;
 
 import '../view_models/mqtt_view_model.dart';
 import '../utils/transitions.dart';
@@ -605,6 +607,36 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
     if (mounted) setState(() {});
   }
 
+  /// When the current item started (a web app's `playbackInfo`).
+  DateTime _itemStartedAt = DateTime.now();
+  Timer? _appStopTimer;
+
+  AppPlayback _appPlaybackFor(MediaItem media) {
+    String? campaignName;
+    for (final c in widget.playerCampaigns) {
+      if (c.campaignId == widget.campaignId) {
+        campaignName = c.campaignName;
+        break;
+      }
+    }
+    return AppPlayback(
+      campaignId: widget.campaignId,
+      campaignName: campaignName,
+      durationSeconds: _effectiveMediaDurationSeconds(media),
+      startedAt: _itemStartedAt,
+    );
+  }
+
+  /// A web app's `stopThisItem`: its item ends after [delayMs], as on
+  /// Android and Windows. (Stopping the whole campaign is not offered.)
+  void _onAppStopRequested(int delayMs, bool stopParent) {
+    _appStopTimer?.cancel();
+    _appStopTimer = Timer(Duration(milliseconds: delayMs), () {
+      if (_isDisposed || !mounted) return;
+      _onMediaEnd();
+    });
+  }
+
   /// Items skipped one after another without anything playing. Once every
   /// item of the zone was skipped, the zone waits before looking again.
   int _skipsInARow = 0;
@@ -927,6 +959,23 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
       return;
     }
 
+    // The ad's hourly cap (ad_slot.schedule.rules plays_per_hour), spread
+    // over the hour, as on Android and Windows. A capped-out ad is not a
+    // play: nothing is reported, and the zone moves on.
+    if (currentMedia.isAd) {
+      final blocked = AdPlayCounter.instance.blockReasonFor(
+          currentMedia.settings?.slotTimelineId,
+          currentMedia.adScheduleRules,
+          DateTime.now());
+      if (blocked != null) {
+        print('$yellow⏭️  AD: ${currentMedia.settings?.slotTimelineId} not played now ($blocked)$reset');
+        _stopMedia();
+        _skipCurrentItem();
+        if (mounted) setState(() {});
+        return;
+      }
+    }
+
     final mqttViewModel = Provider.of<MqttViewModel>(context, listen: false);
     final scheduleMedia = mediaItemIsAdSlot(_slotMediaForScheduleCheck())
         ? _slotMediaForScheduleCheck()
@@ -973,6 +1022,14 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
       _scheduleAllowsPlayback = true;
       _adScheduleFailReported = false;
       _skipsInARow = 0;
+      _itemStartedAt = DateTime.now();
+      _appStopTimer?.cancel();
+      if (currentMedia.isAd) {
+        final slot = currentMedia.settings?.slotTimelineId;
+        if (slot != null && slot.isNotEmpty) {
+          AdPlayCounter.instance.recordStart(slot, DateTime.now());
+        }
+      }
       final effectiveDuration = _effectiveMediaDurationSeconds(currentMedia);
       print(
           '$green▶️  MEDIA: Loading and playing media (duration: $effectiveDuration seconds)$reset');
@@ -1973,6 +2030,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
                   key: ValueKey(cacheKey),
                   media: webAppUrl,
                   onMediaEnd: _onMediaEnd,
+                  appPlayback: () => _appPlaybackFor(media),
+                  onStopRequested: _onAppStopRequested,
                 ),
               ),
             );
@@ -3001,10 +3060,18 @@ class WBViewWidget extends StatefulWidget {
   final String media;
   final VoidCallback onMediaEnd;
 
+  /// A web app item: what it plays as, for its app SDK (Linux).
+  final AppPlayback Function()? appPlayback;
+
+  /// The web app asked to end its item (`stopThisItem`).
+  final void Function(int delayMs, bool stopParent)? onStopRequested;
+
   const WBViewWidget({
     Key? key,
     required this.media,
     required this.onMediaEnd,
+    this.appPlayback,
+    this.onStopRequested,
   }) : super(key: key);
 
   @override
@@ -3036,7 +3103,11 @@ class _WBViewWidgetState extends State<WBViewWidget> {
     }
 
     if (Platform.isLinux) {
-      return LinuxWebView(url: targetUrl);
+      return LinuxWebView(
+        url: targetUrl,
+        appPlayback: widget.appPlayback,
+        onStopRequested: widget.onStopRequested,
+      );
     }
 
     // #region agent log

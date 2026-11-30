@@ -42,6 +42,13 @@ class PlayerAttributes {
   /// Called after any change (restrictions re-checked by the player).
   void Function()? onChanged;
 
+  /// Also called after any change (web apps on screen get the new values).
+  final List<void Function()> listeners = [];
+
+  /// Every value as the app SDK shows it: key -> value.
+  Map<String, Object> plainValues() =>
+      {for (final e in values.entries) e.key: e.value.value};
+
   Future<void> load({Directory? directory}) async {
     _dir = directory ??
         Directory('${Platform.environment['HOME'] ?? '.'}/.local/share/signagex-player');
@@ -130,6 +137,11 @@ class PlayerAttributes {
   void _changed() {
     unawaited(_persist());
     onChanged?.call();
+    for (final listener in List.of(listeners)) {
+      try {
+        listener();
+      } catch (_) {}
+    }
   }
 
   Future<void> _persist() async {

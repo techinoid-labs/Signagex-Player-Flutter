@@ -1,4 +1,7 @@
 import '../utils/restriction_rules.dart';
+import '../utils/ad_frequency.dart';
+import '../services/linux_location.dart';
+import '../services/app_sdk.dart';
 import '../services/linux_asset_cache.dart';
 import '../services/linux_remote_view.dart';
 import '../services/linux_remote_backend.dart' show LinuxRemoteBackend;
@@ -717,6 +720,10 @@ class MqttViewModel extends ChangeNotifier {
 
   // Monitor connectivity changes and reinitialize MQTT on connection recovery
   Future<void> _monitorConnectivity() async {
+    // The hour's ad play counts survive a restart (hourly caps), and reports
+    // queued before a restart go out.
+    unawaited(AdPlayCounter.instance.load());
+    unawaited(retryQueuedAdProofOfPlay());
     await _loadStoredJsonObj();
     await getStoredState();
     await retrieveStoredResponse();
@@ -755,6 +762,8 @@ class MqttViewModel extends ChangeNotifier {
 
   Future<void> _handleConnectivityChange(bool hasConnection) async {
     if (hasConnection) {
+      // Ad proof of play that failed while offline goes now.
+      unawaited(retryQueuedAdProofOfPlay());
       print("this is data $storedJsonObj");
 
       if (storedJsonObj["action"] == "publish_playlist") {
@@ -1171,10 +1180,50 @@ class MqttViewModel extends ChangeNotifier {
     }
   }
 
+  Timer? _linuxLocationTimer;
+  bool _linuxLocationBusy = false;
+
+  /// Linux has no geolocator implementation, so no position was ever
+  /// reported and coordinate location rules always passed. The screen's CMS
+  /// coordinates are used when set, else the system location service
+  /// (LinuxLocation); the position is reported as player_state, as Android
+  /// does. Re-checked every 10 minutes until reported (player_state only
+  /// goes out while connected, and only when the position changes).
+  Future<void> _fetchLinuxLocation() async {
+    _linuxLocationTimer ??= Timer.periodic(
+        const Duration(minutes: 10), (_) => unawaited(_fetchLinuxLocation()));
+    if (_linuxLocationBusy) return;
+    _linuxLocationBusy = true;
+    try {
+      var lat = devicesinfo['latitude'];
+      var lng = devicesinfo['longitude'];
+      final known = lat is num && lng is num && !(lat == 0 && lng == 0);
+      if (!known) {
+        final position = await LinuxLocation.lookup();
+        if (position == null) {
+          _debugLog('linux location: none (no CMS coordinates, no system location)');
+          return;
+        }
+        devicesinfo['latitude'] = position.lat;
+        devicesinfo['longitude'] = position.lng;
+        lat = position.lat;
+        lng = position.lng;
+        _debugLog('linux location from the system: ${position.lat},${position.lng}');
+      }
+      _publishPlayerState((lat as num).toDouble(), (lng as num).toDouble());
+    } catch (e) {
+      _debugLog('linux location failed: $e');
+    } finally {
+      _linuxLocationBusy = false;
+    }
+  }
+
   Future<void> _fetchCurrentLocation() async {
-    // Linux appliances use CMS-configured location. These mobile permission/GPS
-    // channels have no Linux implementation and otherwise fail at every startup.
-    if (Platform.isLinux) return;
+    // The mobile permission/GPS channels have no Linux implementation.
+    if (Platform.isLinux) {
+      unawaited(_fetchLinuxLocation());
+      return;
+    }
     try {
       await _getLocation();
 
@@ -2413,6 +2462,14 @@ class MqttViewModel extends ChangeNotifier {
     return filename;
   }
 
+  // Ad proof of play used to be printed and dropped on any network error, so
+  // a play during a network blip was never recorded. As on Android and
+  // Windows, a failed report is kept (SharedPreferences, at most
+  // _kMaxQueuedAdProofOfPlay, one entry per slot and status) and sent again
+  // at start-up and whenever the connection comes back.
+  static const String _kAdProofOfPlayQueueKey = 'ad_proof_of_play_retry_queue';
+  static const int _kMaxQueuedAdProofOfPlay = 50;
+
   Future<void> reportAdProofOfPlay(AdProofOfPlayRequest request) async {
     if (Platform.isLinux && (!LinuxConfiguration.instance.working ||
         (LinuxInteractivity.instance.active != null && !LinuxInteractivity.instance.overlay && !request.campaignId.startsWith('trigger:')) ||
@@ -2423,6 +2480,12 @@ class MqttViewModel extends ChangeNotifier {
       print('[AdPoP] Skipped: player_code is empty (POST $url)');
       return;
     }
+    final sent = await _postAdProofOfPlay(request);
+    if (!sent) await _enqueueFailedAdProofOfPlay(request);
+  }
+
+  Future<bool> _postAdProofOfPlay(AdProofOfPlayRequest request) async {
+    final url = '$baseurl$adCampaignProofOfPlayPath';
     try {
       final body = request.toJson();
       print('[AdPoP] POST $url');
@@ -2433,10 +2496,55 @@ class MqttViewModel extends ChangeNotifier {
         null,
       );
       print('[AdPoP] Response: $response');
-      print('[AdPoP] Report sent successfully');
-    } catch (e, st) {
+      return true;
+    } catch (e) {
       print('[AdPoP] HTTP/network error: $e');
-      print('[AdPoP] Stack: $st');
+      return false;
+    }
+  }
+
+  Future<void> _enqueueFailedAdProofOfPlay(AdProofOfPlayRequest request) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final queue = adProofQueueWith(
+          prefs.getStringList(_kAdProofOfPlayQueueKey) ?? const [], request, _kMaxQueuedAdProofOfPlay);
+      await prefs.setStringList(_kAdProofOfPlayQueueKey, queue);
+      print('[AdPoP] Queued for retry (queue size=${queue.length}): ${request.dedupKey}');
+    } catch (e) {
+      print('[AdPoP] Failed to persist retry queue entry: $e');
+    }
+  }
+
+  bool _retryingAdProofOfPlay = false;
+
+  /// Sends the queued ad reports once each; those that still fail stay queued.
+  Future<void> retryQueuedAdProofOfPlay() async {
+    if (_retryingAdProofOfPlay) return;
+    _retryingAdProofOfPlay = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getStringList(_kAdProofOfPlayQueueKey) ?? const <String>[];
+      if (raw.isEmpty) return;
+      print('[AdPoP] Retrying ${raw.length} queued proof-of-play report(s)');
+      final stillFailed = <String>[];
+      for (final entry in raw) {
+        AdProofOfPlayRequest request;
+        try {
+          request = AdProofOfPlayRequest.fromJson(jsonDecode(entry) as Map<String, dynamic>);
+        } catch (_) {
+          continue; // corrupt entry: nothing to retry
+        }
+        if (!await _postAdProofOfPlay(request)) stillFailed.add(entry);
+      }
+      if (stillFailed.isEmpty) {
+        await prefs.remove(_kAdProofOfPlayQueueKey);
+      } else {
+        await prefs.setStringList(_kAdProofOfPlayQueueKey, stillFailed);
+      }
+    } catch (e) {
+      print('[AdPoP] Retry of queued reports failed: $e');
+    } finally {
+      _retryingAdProofOfPlay = false;
     }
   }
 
@@ -2852,6 +2960,7 @@ class MqttViewModel extends ChangeNotifier {
       LinuxPlugins.instance
         ..publish = ((m) => _mqttClientService.publish(topic, m, retain: false))
         ..connected = (() => _mqttClientService.isConnected);
+      _wireAppSdk();
       KioskCampaignService.instance.start(topic);
       _startContentSyncLoop();
       // Proof of play for Reports (signed, queued on disk, REST with MQTT fallback).
@@ -2924,6 +3033,37 @@ class MqttViewModel extends ChangeNotifier {
 
   /// player_state: the location the screen re-publishes when it changes
   /// (backend mqtt-player.handler handlePlayerState reads latitude/longitude).
+  /// What the web app SDK (`window.signage`) answers from: this screen, its
+  /// position, the trigger API, and where app events and values go.
+  void _wireAppSdk() {
+    AppSdkController.instance.env = AppSdkEnvironment(
+      playerId: () => _devicePlayerId ?? '',
+      playerName: () => _devicePlayerName.isEmpty ? '' : _devicePlayerName.first,
+      playerVersion: () =>
+          '${devicesinfo["player_version"] ?? ''}'.replaceFirst('Version: ', ''),
+      playerTags: () => List<String>.from(_devicePlayerTags),
+      location: () {
+        final lat = devicesinfo['latitude'];
+        final lng = devicesinfo['longitude'];
+        if (lat is! num || lng is! num || (lat == 0 && lng == 0)) return null;
+        return {'lat': lat.toDouble(), 'lng': lng.toDouble(), 'src': 'gps'};
+      },
+      publish: (message) {
+        if (topic.isEmpty) return;
+        _mqttClientService.publish(topic, jsonEncode(message), retain: false);
+      },
+      connected: () => topic.isNotEmpty && _mqttClientService.isConnected,
+      // The rotation's next campaign, now.
+      stopCurrentCampaign: () {
+        _timerOfCampaign?.cancel();
+        _updateIndexForCampain();
+      },
+      triggerLocalApi: (value, params) =>
+          LinuxInteractivity.instance.triggerLocalApi(value) > 0,
+    );
+    AppSdkController.instance.flush();
+  }
+
   void _publishPlayerState(double lat, double lng) {
     if (!Platform.isLinux) return;
     if (_reportedLat == lat && _reportedLng == lng) return;
@@ -4402,6 +4542,7 @@ class MqttViewModel extends ChangeNotifier {
   /// This screen's own tags as the pairing response gave them.
   List<String> _pairingPlayerTags = const [];
   List<String> _devicePlayerName = const [];
+  String? _devicePlayerId;
   String? _deviceLocationName;
 
   /// Pulls the attributes restrictions are evaluated against out of the
@@ -4415,6 +4556,8 @@ class MqttViewModel extends ChangeNotifier {
         // Windows evaluate the screen's tags only.
         _pairingPlayerTags = _asStringList(data['tags']);
         _devicePlayerTags = _pairingPlayerTags;
+        final id = data['id'];
+        if (id != null && '$id'.isNotEmpty) _devicePlayerId = '$id';
         final name = data['name'];
         _devicePlayerName =
             (name is String && name.trim().isNotEmpty) ? [name] : const [];

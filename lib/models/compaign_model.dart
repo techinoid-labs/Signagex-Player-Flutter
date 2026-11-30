@@ -366,6 +366,10 @@ class MediaItem {
   /// A composition element bound to a data feed (properties.dataFeed).
   Map<String, dynamic>? dataFeed;
 
+  /// An ad space's weekly rules (`ad_slot.schedule.rules`), which carry its
+  /// hourly play cap. See AdFrequencyPolicy.
+  List<Map>? adScheduleRules;
+
   MediaItem({
     this.settings,
     this.schedule,
@@ -373,6 +377,7 @@ class MediaItem {
     this.mediaUrl,
     this.zones,
     this.canvas,
+    this.adScheduleRules,
     this.id,
     this.itemId,
     this.dataFeed,
@@ -1108,9 +1113,19 @@ class MediaItem {
       mediaUrl: mediaUrl,
       zones: parseNestedZones(json),
       canvas: Resolution.tryFromJson(json['canvas']),
+      adScheduleRules: adScheduleRulesFromJson(json),
       id: json['id']?.toString(),
       itemId: (json['item_id'] ?? json['itemId'])?.toString(),
     );
+  }
+
+  static List<Map>? adScheduleRulesFromJson(Map<String, dynamic> json) {
+    final slot = json['ad_slot'];
+    final schedule = slot is Map ? slot['schedule'] : null;
+    final rules = schedule is Map ? schedule['rules'] : null;
+    if (rules is! List) return null;
+    final list = rules.whereType<Map>().toList();
+    return list.isEmpty ? null : list;
   }
 
   Map<String, dynamic> toJson() => {
