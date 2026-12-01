@@ -42,6 +42,13 @@ class PlayerAttributes {
   /// Called after any change (restrictions re-checked by the player).
   void Function()? onChanged;
 
+  /// Also called after any change (web apps on screen get the new values).
+  final List<void Function()> listeners = [];
+
+  /// Every value as the app SDK shows it: key -> value.
+  Map<String, Object> plainValues() =>
+      {for (final e in values.entries) e.key: e.value.value};
+
   Future<void> load({Directory? directory}) async {
     _dir = directory ??
         Directory('${Platform.environment['HOME'] ?? '.'}/.local/share/signagex-player');
@@ -130,6 +137,11 @@ class PlayerAttributes {
   void _changed() {
     unawaited(_persist());
     onChanged?.call();
+    for (final listener in List.of(listeners)) {
+      try {
+        listener();
+      } catch (_) {}
+    }
   }
 
   Future<void> _persist() async {
@@ -164,16 +176,18 @@ class PlayerAttributes {
     }
     if (!present || operands.isEmpty) return false;
     final text = '$stored';
+    // Compared with case, as on Android and Windows: the same rule must give
+    // the same answer on every player.
     switch (op) {
       case 'is':
-        return text.toLowerCase() == operands[0].toLowerCase();
+        return text == operands[0];
       case 'isnot':
-        return text.toLowerCase() != operands[0].toLowerCase();
+        return text != operands[0];
       case 'contains':
-        return text.toLowerCase().contains(operands[0].toLowerCase());
+        return text.contains(operands[0]);
       case 'notcontains':
       case 'doesnotcontain':
-        return !text.toLowerCase().contains(operands[0].toLowerCase());
+        return !text.contains(operands[0]);
       case 'greaterthan':
         final a = n(stored), b = n(operands[0]);
         return a != null && b != null && a > b;

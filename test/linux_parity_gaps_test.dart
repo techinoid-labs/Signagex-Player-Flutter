@@ -160,7 +160,9 @@ void main() {
       Object? v(String k) => {'temperature': 15, 'condition': 'rain'}[k];
       expect(PlayerAttributes.evaluate('is-between', ['temperature', '10', '20'], v), isTrue);
       expect(PlayerAttributes.evaluate('greater-than', ['temperature', '20'], v), isFalse);
-      expect(PlayerAttributes.evaluate('is', ['condition', 'RAIN'], v), isTrue);
+      // With case, as on Android and Windows.
+      expect(PlayerAttributes.evaluate('is', ['condition', 'rain'], v), isTrue);
+      expect(PlayerAttributes.evaluate('is', ['condition', 'RAIN'], v), isFalse);
       expect(PlayerAttributes.evaluate('is-not', ['missing', 'x'], v), isFalse);
       expect(PlayerAttributes.evaluate('empty', ['missing'], v), isTrue);
       expect(PlayerAttributes.evaluate('not-empty', ['condition'], v), isTrue);
