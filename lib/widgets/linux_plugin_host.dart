@@ -58,7 +58,13 @@ class _PluginViewState extends State<_PluginView> {
     _controller = cef.WebviewManager().createWebView(loading: const SizedBox.shrink());
     _controller.setWebviewListener(cef.WebviewEventsListener(
       onTitleChanged: (title) => LinuxPlugins.instance.onTitle(widget.spec.instanceId, title),
+      onLoadEnd: (_, __) => LinuxPlugins.instance.pageLoaded(widget.spec.instanceId),
     ));
+    // An uploaded plugin app talks to the player through the app SDK.
+    LinuxPlugins.instance.attachView(widget.spec.instanceId, (js) {
+      if (!_controller.value) return;
+      unawaited(_controller.evaluateJavascript(js).then((_) {}, onError: (_) {}));
+    });
     unawaited(_open());
   }
 
@@ -88,6 +94,7 @@ class _PluginViewState extends State<_PluginView> {
 
   @override
   void dispose() {
+    LinuxPlugins.instance.detachView(widget.spec.instanceId);
     _controller.dispose();
     super.dispose();
   }

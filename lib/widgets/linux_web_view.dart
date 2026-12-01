@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import '../services/linux_configuration.dart';
 import '../services/linux_diagnostics.dart';
+import '../services/app_sdk.dart';
 
 import 'package:flutter/material.dart';
 import 'package:webview_cef/webview_cef.dart' as cef;
@@ -26,7 +27,15 @@ const _rebootKey = 'linux_web_stall_reboot_at';
 /// then the player restarts, see [WebStallPolicy].
 class LinuxWebView extends StatefulWidget {
   final String url;
-  const LinuxWebView({super.key, required this.url});
+
+  /// A web app on screen: what it plays as, for its app SDK
+  /// (`window.signage`). Null for any other page.
+  final AppPlayback Function()? appPlayback;
+
+  /// The app asked to end its item (`stopThisItem`) after [delayMs].
+  final void Function(int delayMs, bool stopParent)? onStopRequested;
+
+  const LinuxWebView({super.key, required this.url, this.appPlayback, this.onStopRequested});
 
   @override
   State<LinuxWebView> createState() => _LinuxWebViewState();
@@ -45,6 +54,19 @@ class _LinuxWebViewState extends State<LinuxWebView> {
   // Only trusted once the page has answered: a browser that cannot run the
   // probe at all must never look frozen.
   bool _probeWorks = false;
+
+  /// The app SDK host of a web app page (see AppSdkController), and the last
+  /// SDK message it handled.
+  AppSdkHost? _sdk;
+  int _sdkLast = 0;
+  Size? _size;
+
+  /// The page to load: a web app page gets the SDK's title carrier turned on.
+  String get _url {
+    final appId = webAppInstanceIdOf(widget.url);
+    return appId != null && widget.appPlayback != null ? titleHostUrl(widget.url) : widget.url;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -53,13 +75,55 @@ class _LinuxWebViewState extends State<LinuxWebView> {
     );
     _controller.setWebviewListener(cef.WebviewEventsListener(
       onLoadEnd: (_, url) => _onLoadEnd(url),
+      onTitleChanged: _onTitle,
     ));
+    _attachSdk();
     unawaited(_initialize());
+  }
+
+  void _attachSdk() {
+    final appId = webAppInstanceIdOf(widget.url);
+    final playback = widget.appPlayback;
+    if (appId == null || playback == null) return;
+    final host = AppSdkHost(
+      instanceId: appId,
+      evaluate: (js) {
+        if (!mounted || !_controller.value) return;
+        unawaited(_controller.evaluateJavascript(js).then((_) {}, onError: (_) {}));
+      },
+      playback: playback,
+      size: () => _size == null ? null : (width: _size!.width, height: _size!.height),
+      visible: () => true,
+      stopThisItem: (delayMs, stopParent) => widget.onStopRequested?.call(delayMs, stopParent),
+    );
+    _sdk = host;
+    _sdkLast = 0;
+    AppSdkController.instance.register(host);
+  }
+
+  void _detachSdk() {
+    final host = _sdk;
+    if (host != null) AppSdkController.instance.unregister(host);
+    _sdk = null;
+  }
+
+  /// The SDK in the page sets its title to the messages not acknowledged yet.
+  void _onTitle(String title) {
+    final host = _sdk;
+    if (host == null) return;
+    final messages = titleHostMessages(title);
+    if (messages.isEmpty) return;
+    for (final (id, message) in messages) {
+      if (id <= _sdkLast) continue;
+      _sdkLast = id;
+      AppSdkController.instance.onPageMessage(host, message);
+    }
+    host.evaluate('window.__signagexSdk && window.__signagexSdk.ack && window.__signagexSdk.ack($_sdkLast)');
   }
 
   Future<void> _initialize() async {
     try {
-      await _controller.initialize(widget.url);
+      await _controller.initialize(_url);
       if (!mounted) return;
       print('[WEB_RECOVERY] browser ready');
       _timer = Timer.periodic(const Duration(seconds: 5), (_) {
@@ -77,6 +141,8 @@ class _LinuxWebViewState extends State<LinuxWebView> {
 
   void _onLoadEnd(String url) {
     if (!mounted) return;
+    // A (re)loaded page numbers its SDK messages from 1 again.
+    _sdkLast = 0;
     if (url.startsWith('signagex-load-failed:')) {
       if (!_failed) {
         print('[WEB_RECOVERY] failed page detected');
@@ -155,7 +221,7 @@ class _LinuxWebViewState extends State<LinuxWebView> {
         unawaited(_report('Screen content froze; reloading the page automatically', 'warning',
             incident: 'web_stall'));
         try {
-          await _controller.loadUrl(widget.url).timeout(const Duration(seconds: 4));
+          await _controller.loadUrl(_url).timeout(const Duration(seconds: 4));
         } catch (error) {
           print('[WEB_RECOVERY] reload unavailable: $error');
         }
@@ -193,7 +259,7 @@ class _LinuxWebViewState extends State<LinuxWebView> {
     _checking = true;
     try {
       print('[WEB_RECOVERY] retrying failed page');
-      await _controller.loadUrl(widget.url)
+      await _controller.loadUrl(_url)
           .timeout(const Duration(seconds: 4));
     } catch (error) {
       print('[WEB_RECOVERY] retry unavailable: $error');
@@ -206,6 +272,8 @@ class _LinuxWebViewState extends State<LinuxWebView> {
   void didUpdateWidget(covariant LinuxWebView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.url != widget.url) {
+      _detachSdk();
+      _attachSdk();
       _failed = false;
       _retry.recovered();
       _stall.reset(DateTime.now());
@@ -216,7 +284,7 @@ class _LinuxWebViewState extends State<LinuxWebView> {
   Future<void> _loadUpdatedUrl() async {
     try {
       await _controller.ready;
-      if (mounted) await _controller.loadUrl(widget.url);
+      if (mounted) await _controller.loadUrl(_url);
     } catch (error) {
       print('[WEB_RECOVERY] updated page load failed: $error');
     }
@@ -224,6 +292,7 @@ class _LinuxWebViewState extends State<LinuxWebView> {
 
   @override
   void dispose() {
+    _detachSdk();
     _timer?.cancel();
     _stallTimer?.cancel();
     _controller.dispose();
@@ -231,7 +300,13 @@ class _LinuxWebViewState extends State<LinuxWebView> {
   }
 
   @override
-  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
+  Widget build(BuildContext context) => LayoutBuilder(builder: (_, constraints) {
+    final size = Size(constraints.maxWidth, constraints.maxHeight);
+    if (size != _size && size.isFinite) {
+      _size = size;
+      _sdk?.sendState({'size': {'width': size.width.round(), 'height': size.height.round()}});
+    }
+    return ValueListenableBuilder<bool>(
     valueListenable: _controller,
     builder: (_, ready, __) => ColoredBox(
       color: Colors.black,
@@ -255,4 +330,5 @@ class _LinuxWebViewState extends State<LinuxWebView> {
       ]),
     ),
   );
+  });
 }

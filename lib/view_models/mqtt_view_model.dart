@@ -1,3 +1,7 @@
+import '../utils/restriction_rules.dart';
+import '../utils/ad_frequency.dart';
+import '../services/linux_location.dart';
+import '../services/app_sdk.dart';
 import '../services/linux_asset_cache.dart';
 import '../services/linux_remote_view.dart';
 import '../services/linux_remote_backend.dart' show LinuxRemoteBackend;
@@ -164,7 +168,7 @@ class MqttViewModel extends ChangeNotifier {
             tests.add(checkRestrictions([Restriction.fromJson(Map<String,dynamic>.from(raw))]));
           }
           for (final nested in group['groups'] as List? ?? []) { tests.add(groupAllowed(nested as Map,depth+1)); }
-          return tests.isEmpty || (group['logic_operator']?.toString().toUpperCase() == 'OR' ? tests.any((v)=>v) : tests.every((v)=>v));
+          return tests.isEmpty || ((group['operator'] ?? group['logic_operator'])?.toString().toUpperCase() == 'OR' ? tests.any((v)=>v) : tests.every((v)=>v));
         }
         if (!(item['restriction_groups'] as List? ?? []).every((group)=>groupAllowed(group as Map,0))) return false;
         final schedule = item['schedule'] as Map?;
@@ -717,6 +721,10 @@ class MqttViewModel extends ChangeNotifier {
 
   // Monitor connectivity changes and reinitialize MQTT on connection recovery
   Future<void> _monitorConnectivity() async {
+    // The hour's ad play counts survive a restart (hourly caps), and reports
+    // queued before a restart go out.
+    unawaited(AdPlayCounter.instance.load());
+    unawaited(retryQueuedAdProofOfPlay());
     await _loadStoredJsonObj();
     await getStoredState();
     await retrieveStoredResponse();
@@ -755,6 +763,8 @@ class MqttViewModel extends ChangeNotifier {
 
   Future<void> _handleConnectivityChange(bool hasConnection) async {
     if (hasConnection) {
+      // Ad proof of play that failed while offline goes now.
+      unawaited(retryQueuedAdProofOfPlay());
       print("this is data $storedJsonObj");
 
       if (storedJsonObj["action"] == "publish_playlist") {
@@ -1171,10 +1181,50 @@ class MqttViewModel extends ChangeNotifier {
     }
   }
 
+  Timer? _linuxLocationTimer;
+  bool _linuxLocationBusy = false;
+
+  /// Linux has no geolocator implementation, so no position was ever
+  /// reported and coordinate location rules always passed. The screen's CMS
+  /// coordinates are used when set, else the system location service
+  /// (LinuxLocation); the position is reported as player_state, as Android
+  /// does. Re-checked every 10 minutes until reported (player_state only
+  /// goes out while connected, and only when the position changes).
+  Future<void> _fetchLinuxLocation() async {
+    _linuxLocationTimer ??= Timer.periodic(
+        const Duration(minutes: 10), (_) => unawaited(_fetchLinuxLocation()));
+    if (_linuxLocationBusy) return;
+    _linuxLocationBusy = true;
+    try {
+      var lat = devicesinfo['latitude'];
+      var lng = devicesinfo['longitude'];
+      final known = lat is num && lng is num && !(lat == 0 && lng == 0);
+      if (!known) {
+        final position = await LinuxLocation.lookup();
+        if (position == null) {
+          _debugLog('linux location: none (no CMS coordinates, no system location)');
+          return;
+        }
+        devicesinfo['latitude'] = position.lat;
+        devicesinfo['longitude'] = position.lng;
+        lat = position.lat;
+        lng = position.lng;
+        _debugLog('linux location from the system: ${position.lat},${position.lng}');
+      }
+      _publishPlayerState((lat as num).toDouble(), (lng as num).toDouble());
+    } catch (e) {
+      _debugLog('linux location failed: $e');
+    } finally {
+      _linuxLocationBusy = false;
+    }
+  }
+
   Future<void> _fetchCurrentLocation() async {
-    // Linux appliances use CMS-configured location. These mobile permission/GPS
-    // channels have no Linux implementation and otherwise fail at every startup.
-    if (Platform.isLinux) return;
+    // The mobile permission/GPS channels have no Linux implementation.
+    if (Platform.isLinux) {
+      unawaited(_fetchLinuxLocation());
+      return;
+    }
     try {
       await _getLocation();
 
@@ -2484,6 +2534,14 @@ class MqttViewModel extends ChangeNotifier {
     return filename;
   }
 
+  // Ad proof of play used to be printed and dropped on any network error, so
+  // a play during a network blip was never recorded. As on Android and
+  // Windows, a failed report is kept (SharedPreferences, at most
+  // _kMaxQueuedAdProofOfPlay, one entry per slot and status) and sent again
+  // at start-up and whenever the connection comes back.
+  static const String _kAdProofOfPlayQueueKey = 'ad_proof_of_play_retry_queue';
+  static const int _kMaxQueuedAdProofOfPlay = 50;
+
   Future<void> reportAdProofOfPlay(AdProofOfPlayRequest request) async {
     if (Platform.isLinux && (!LinuxConfiguration.instance.working ||
         (LinuxInteractivity.instance.active != null && !LinuxInteractivity.instance.overlay && !request.campaignId.startsWith('trigger:')) ||
@@ -2494,6 +2552,12 @@ class MqttViewModel extends ChangeNotifier {
       print('[AdPoP] Skipped: player_code is empty (POST $url)');
       return;
     }
+    final sent = await _postAdProofOfPlay(request);
+    if (!sent) await _enqueueFailedAdProofOfPlay(request);
+  }
+
+  Future<bool> _postAdProofOfPlay(AdProofOfPlayRequest request) async {
+    final url = '$baseurl$adCampaignProofOfPlayPath';
     try {
       final body = request.toJson();
       print('[AdPoP] POST $url');
@@ -2504,10 +2568,55 @@ class MqttViewModel extends ChangeNotifier {
         null,
       );
       print('[AdPoP] Response: $response');
-      print('[AdPoP] Report sent successfully');
-    } catch (e, st) {
+      return true;
+    } catch (e) {
       print('[AdPoP] HTTP/network error: $e');
-      print('[AdPoP] Stack: $st');
+      return false;
+    }
+  }
+
+  Future<void> _enqueueFailedAdProofOfPlay(AdProofOfPlayRequest request) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final queue = adProofQueueWith(
+          prefs.getStringList(_kAdProofOfPlayQueueKey) ?? const [], request, _kMaxQueuedAdProofOfPlay);
+      await prefs.setStringList(_kAdProofOfPlayQueueKey, queue);
+      print('[AdPoP] Queued for retry (queue size=${queue.length}): ${request.dedupKey}');
+    } catch (e) {
+      print('[AdPoP] Failed to persist retry queue entry: $e');
+    }
+  }
+
+  bool _retryingAdProofOfPlay = false;
+
+  /// Sends the queued ad reports once each; those that still fail stay queued.
+  Future<void> retryQueuedAdProofOfPlay() async {
+    if (_retryingAdProofOfPlay) return;
+    _retryingAdProofOfPlay = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getStringList(_kAdProofOfPlayQueueKey) ?? const <String>[];
+      if (raw.isEmpty) return;
+      print('[AdPoP] Retrying ${raw.length} queued proof-of-play report(s)');
+      final stillFailed = <String>[];
+      for (final entry in raw) {
+        AdProofOfPlayRequest request;
+        try {
+          request = AdProofOfPlayRequest.fromJson(jsonDecode(entry) as Map<String, dynamic>);
+        } catch (_) {
+          continue; // corrupt entry: nothing to retry
+        }
+        if (!await _postAdProofOfPlay(request)) stillFailed.add(entry);
+      }
+      if (stillFailed.isEmpty) {
+        await prefs.remove(_kAdProofOfPlayQueueKey);
+      } else {
+        await prefs.setStringList(_kAdProofOfPlayQueueKey, stillFailed);
+      }
+    } catch (e) {
+      print('[AdPoP] Retry of queued reports failed: $e');
+    } finally {
+      _retryingAdProofOfPlay = false;
     }
   }
 
@@ -2905,7 +3014,9 @@ class MqttViewModel extends ChangeNotifier {
       print('MQTT_LOGS:: Cannot subscribe - topic is empty');
       return;
     }
-    _mqttClientService.subscribe(topic);
+    // QoS 1, as on Android: Run now, on demand and publish_campaign used to
+    // be lost on a weak connection at QoS 0.
+    _mqttClientService.subscribe(topic, reliable: true);
     // Remote-view screenshots are published here and cursor/click commands
     // from the CMS arrive here too — without this the player would stream
     // screenshots out but never receive any input back.
@@ -2921,6 +3032,7 @@ class MqttViewModel extends ChangeNotifier {
       LinuxPlugins.instance
         ..publish = ((m) => _mqttClientService.publish(topic, m, retain: false))
         ..connected = (() => _mqttClientService.isConnected);
+      _wireAppSdk();
       KioskCampaignService.instance.start(topic);
       _startContentSyncLoop();
       // Proof of play for Reports (signed, queued on disk, REST with MQTT fallback).
@@ -2993,6 +3105,37 @@ class MqttViewModel extends ChangeNotifier {
 
   /// player_state: the location the screen re-publishes when it changes
   /// (backend mqtt-player.handler handlePlayerState reads latitude/longitude).
+  /// What the web app SDK (`window.signage`) answers from: this screen, its
+  /// position, the trigger API, and where app events and values go.
+  void _wireAppSdk() {
+    AppSdkController.instance.env = AppSdkEnvironment(
+      playerId: () => _devicePlayerId ?? '',
+      playerName: () => _devicePlayerName.isEmpty ? '' : _devicePlayerName.first,
+      playerVersion: () =>
+          '${devicesinfo["player_version"] ?? ''}'.replaceFirst('Version: ', ''),
+      playerTags: () => List<String>.from(_devicePlayerTags),
+      location: () {
+        final lat = devicesinfo['latitude'];
+        final lng = devicesinfo['longitude'];
+        if (lat is! num || lng is! num || (lat == 0 && lng == 0)) return null;
+        return {'lat': lat.toDouble(), 'lng': lng.toDouble(), 'src': 'gps'};
+      },
+      publish: (message) {
+        if (topic.isEmpty) return;
+        _mqttClientService.publish(topic, jsonEncode(message), retain: false);
+      },
+      connected: () => topic.isNotEmpty && _mqttClientService.isConnected,
+      // The rotation's next campaign, now.
+      stopCurrentCampaign: () {
+        _timerOfCampaign?.cancel();
+        _updateIndexForCampain();
+      },
+      triggerLocalApi: (value, params) =>
+          LinuxInteractivity.instance.triggerLocalApi(value) > 0,
+    );
+    AppSdkController.instance.flush();
+  }
+
   void _publishPlayerState(double lat, double lng) {
     if (!Platform.isLinux) return;
     if (_reportedLat == lat && _reportedLng == lng) return;
@@ -3723,22 +3866,33 @@ class MqttViewModel extends ChangeNotifier {
     } else if (jsonObj["action"] == "publish_interactivity") {
       _interactivityModel = interactivityModelFromJson(jsonEncode(jsonObj));
       print("i am in intractvity");
-    } else if (jsonObj["action"] == "remove_playlist") {
-      debugPrint("remove playlist and update screen");
-      Map<String, dynamic> sendLog = {
-        "action": "player_logs",
-        "log": "Remove Playlist",
-        "name": "Player ${deviceInfo?["hardware_details"]["model"] ?? ""}",
-        "type": "info",
-        "date_time": DateTime.now().toIso8601String(),
-      };
-
-      _mqttClientService.publish(topic, jsonEncode(sendLog));
-      SharedPreferences prefs = await SharedPreferences.getInstance();
-      await prefs.clear();
-      await _resetLocalPlayerSession();
-
-      await _checkPairingStatus();
+    } else if (jsonObj["action"] == "remove_playlist" ||
+        jsonObj["action"] == "remove_campaign") {
+      // The backend sends remove_* when a screen leaves a group, right AFTER
+      // the publish_campaign that already carries what the screen should now
+      // show, and the CMS removes content with a fresh publish_campaign.
+      // prefs.clear() here wiped that new content (and the pairing), so the
+      // screen went blank until the next check. As on Android and Windows,
+      // the push is only logged and acknowledged (_syncAckOnApply); asking
+      // the backend for the current playback covers a removal whose publish
+      // this screen missed.
+      _mqttClientService.publish(
+          topic,
+          jsonEncode({
+            "action": "player_logs",
+            "log": jsonObj["action"] == "remove_playlist"
+                ? "Remove Playlist"
+                : "Remove Campaign",
+            "name": "Player ${deviceInfo?["hardware_details"]?["model"] ?? ""}",
+            "type": "info",
+            "date_time": DateTime.now().toIso8601String(),
+          }));
+      if (topic.isNotEmpty && _mqttClientService.isConnected) {
+        _lastPlaybackRequest = DateTime.now();
+        _mqttClientService.publish(topic,
+            jsonEncode({'action': 'request_playback', 'sender': 'linux'}),
+            retain: false);
+      }
     } else if (jsonObj["action"] == "action_delete") {
       if (Platform.isLinux) {
         // Unpaired: plugin values and plugins belong to the old pairing.
@@ -3760,21 +3914,6 @@ class MqttViewModel extends ChangeNotifier {
       await _resetLocalPlayerSession();
       await _checkPairingStatus();
       await getStoredState();
-    } else if (jsonObj["action"] == "remove_campaign") {
-      debugPrint("remove playlist and update screen");
-      Map<String, dynamic> sendLog = {
-        "action": "player_logs",
-        "log": "Remove Campaign",
-        "name": "Player ${deviceInfo?["hardware_details"]["model"] ?? ""}",
-        "type": "info",
-        "date_time": DateTime.now().toIso8601String(),
-      };
-
-      _mqttClientService.publish(topic, jsonEncode(sendLog));
-      SharedPreferences prefs = await SharedPreferences.getInstance();
-      await prefs.clear();
-      await _resetLocalPlayerSession();
-      await _checkPairingStatus();
     }
     notifyListeners();
   }
@@ -4419,6 +4558,21 @@ class MqttViewModel extends ChangeNotifier {
   /// fleet at once, which is far worse on signage than showing content that
   /// should have been withheld. Every such case is logged.
   bool _evaluateRestriction(Restriction restriction, DateTime now) {
+    final result = _evaluateRestrictionRule(restriction, now);
+    // A "don't play when" rule the backend could not rewrite into the
+    // opposite operator (device attribute, location, long date ranges)
+    // arrives with logic_operator NOT: its result is negated, as on Android
+    // and Windows. It used to be read as an ordinary AND rule, so it played
+    // the opposite way.
+    final applied = applyLogicOperator(restriction.logicOperator, result);
+    if (applied != result) {
+      _debugLog('checkRestrictions: ${restriction.type} rule is negated '
+          '(NOT): $result -> $applied');
+    }
+    return applied;
+  }
+
+  bool _evaluateRestrictionRule(Restriction restriction, DateTime now) {
     if (restriction.type == null || restriction.operator == null) {
       _debugLog('checkRestrictions: malformed restriction '
           '(type=${restriction.type} operator=${restriction.operator}) -> pass');
@@ -4457,7 +4611,10 @@ class MqttViewModel extends ChangeNotifier {
 
   // -- Device attributes the non-date/time restrictions test against --
   List<String> _devicePlayerTags = const [];
+  /// This screen's own tags as the pairing response gave them.
+  List<String> _pairingPlayerTags = const [];
   List<String> _devicePlayerName = const [];
+  String? _devicePlayerId;
   String? _deviceLocationName;
 
   /// Pulls the attributes restrictions are evaluated against out of the
@@ -4466,10 +4623,13 @@ class MqttViewModel extends ChangeNotifier {
     try {
       final data = response['data'];
       if (data is Map) {
-        _devicePlayerTags = [
-          ..._asStringList(data['tags']),
-          ..._asStringList(data['playerGroups']),
-        ];
+        // Only the screen's own tags. Group names used to be added too, so
+        // a tag rule matched a group with the same name; Android and
+        // Windows evaluate the screen's tags only.
+        _pairingPlayerTags = _asStringList(data['tags']);
+        _devicePlayerTags = _pairingPlayerTags;
+        final id = data['id'];
+        if (id != null && '$id'.isNotEmpty) _devicePlayerId = '$id';
         final name = data['name'];
         _devicePlayerName =
             (name is String && name.trim().isNotEmpty) ? [name] : const [];
@@ -4509,9 +4669,13 @@ class MqttViewModel extends ChangeNotifier {
       }
     }
     if (fromCampaigns.isEmpty) return;
-    final merged = <String>{..._devicePlayerTags, ...fromCampaigns}.toList();
-    if (merged.length != _devicePlayerTags.length) {
-      _devicePlayerTags = merged;
+    // Rebuilt from this payload every time, not added to what was there: a
+    // tag removed in the CMS used to stay on the screen until a restart.
+    final next = <String>{..._pairingPlayerTags, ...fromCampaigns}.toList();
+    final changed = next.length != _devicePlayerTags.length ||
+        next.any((t) => !_devicePlayerTags.contains(t));
+    if (changed) {
+      _devicePlayerTags = next;
       _debugLog('player tags from campaign payload: $fromCampaigns '
           '-> device tags now $_devicePlayerTags');
     }
@@ -4679,54 +4843,34 @@ class MqttViewModel extends ChangeNotifier {
           }
           return false;
 
+        // The backend writes date rules with these meanings (it rewrites
+        // "don't play before/after/between" into them), as Android and
+        // Windows read them:
+        //   on      -- today is one of the listed days
+        //   not-on  -- today is none of the listed days
+        //   is-before / is-after -- strictly before / after the day
+        // "on" used to mean "on or after", "not-on" only looked at the first
+        // day (so "don't play between A and B" blocked only day A) and
+        // "is-after" included the day itself.
         case "on":
-          if (values.isNotEmpty) {
-            final targetDate = DateTime.parse(values[0]);
-            final targetDateOnly =
-                DateTime(targetDate.year, targetDate.month, targetDate.day);
-            final nowDateOnly = DateTime(now.year, now.month, now.day);
-
-            final shouldPlay = nowDateOnly.isAtSameMomentAs(targetDateOnly) ||
-                nowDateOnly.isAfter(targetDateOnly);
-
-            print(
-                "DATE_CHECK:: on - target: ${targetDateOnly.toString().split(' ')[0]}, current: ${nowDateOnly.toString().split(' ')[0]}, shouldPlay: $shouldPlay");
+          {
+            final shouldPlay = dateIsOneOf(values, now);
+            print("DATE_CHECK:: on - targets: $values, shouldPlay: $shouldPlay");
             return shouldPlay;
           }
-          return false;
 
         case "is-before":
-          if (values.isNotEmpty) {
-            final targetDate = DateTime.parse(values[0]);
-            return now.isBefore(targetDate);
-          }
-          return false;
+          return values.isNotEmpty && dateIsBefore(values[0], now);
 
         case "is-after":
-          if (values.isNotEmpty) {
-            final targetDate = DateTime.parse(values[0]);
-            final targetDateOnly =
-                DateTime(targetDate.year, targetDate.month, targetDate.day);
-            final nowDateOnly = DateTime(now.year, now.month, now.day);
-
-            final shouldPlay = nowDateOnly.isAfter(targetDateOnly) ||
-                nowDateOnly.isAtSameMomentAs(targetDateOnly);
-
-            print(
-                "DATE_CHECK:: is-after - target: ${targetDateOnly.toString().split(' ')[0]}, current: ${nowDateOnly.toString().split(' ')[0]}, shouldPlay: $shouldPlay");
+          {
+            final shouldPlay = values.isNotEmpty && dateIsAfter(values[0], now);
+            print("DATE_CHECK:: is-after - target: ${values.isEmpty ? '-' : values[0]}, shouldPlay: $shouldPlay");
             return shouldPlay;
           }
-          return false;
 
         case "not-on":
-          if (values.isNotEmpty) {
-            final targetDate = DateTime.parse(values[0]);
-            final targetDateOnly =
-                DateTime(targetDate.year, targetDate.month, targetDate.day);
-            final nowDateOnly = DateTime(now.year, now.month, now.day);
-            return !(nowDateOnly.isAtSameMomentAs(targetDateOnly));
-          }
-          return false;
+          return !dateIsOneOf(values, now);
 
         default:
           print("Unknown date restriction operator: $operator");
@@ -4763,10 +4907,11 @@ class MqttViewModel extends ChangeNotifier {
             final endTime = _parseTimeString(values[1]);
             final currentTime =
                 DateTime(now.year, now.month, now.day, now.hour, now.minute);
-            final result = (currentTime.isAfter(startTime) ||
-                    currentTime.isAtSameMomentAs(startTime)) &&
-                (currentTime.isBefore(endTime) ||
-                    currentTime.isAtSameMomentAs(endTime));
+            // Both ends are anchored to today, so an overnight window such as
+            // 22:00-06:00 could never be true. When the end is before the
+            // start, the window wraps past midnight: at/after start OR
+            // at/before end.
+            final result = timeIsBetween(startTime, endTime, currentTime);
             print(
                 "${cyan}TIME_CHECK:: is-between - start: ${startTime.hour}:${startTime.minute.toString().padLeft(2, '0')}, end: ${endTime.hour}:${endTime.minute.toString().padLeft(2, '0')}, current: ${currentTime.hour}:${currentTime.minute.toString().padLeft(2, '0')}, result: $result$reset");
             return result;

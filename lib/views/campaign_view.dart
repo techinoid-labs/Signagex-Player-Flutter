@@ -21,6 +21,10 @@ import 'package:video_player/video_player.dart';
 import 'package:digital_signage/models/ad_proof_of_play_model.dart';
 import 'package:digital_signage/models/compaign_model.dart';
 import 'package:digital_signage/utils/log_format.dart';
+import 'package:digital_signage/utils/zone_canvas.dart';
+import 'package:digital_signage/utils/media_items.dart';
+import 'package:digital_signage/utils/ad_frequency.dart';
+import '../services/app_sdk.dart' show AppPlayback;
 
 import '../view_models/mqtt_view_model.dart';
 import '../utils/transitions.dart';
@@ -413,9 +417,18 @@ class _CampaignViewState extends State<CampaignView> {
     final deviceWidth = screenSize.width;
     final deviceHeight = screenSize.height;
 
-    final campaignWidth = campaign.resolution?.width?.toDouble() ?? deviceWidth;
-    final campaignHeight =
-        campaign.resolution?.height?.toDouble() ?? deviceHeight;
+    // The layout's own canvas (portrait layouts included), else the older
+    // resolution, as on Android and Windows (see ZoneCanvas). With neither,
+    // the screen size as before.
+    final zoneCanvas = (campaign.canvas == null && campaign.resolution == null)
+        ? null
+        : ZoneCanvas.resolve(
+            canvas: campaign.canvas,
+            fallback: campaign.resolution,
+            zones: campaign.zones,
+          );
+    final campaignWidth = zoneCanvas?.width?.toDouble() ?? deviceWidth;
+    final campaignHeight = zoneCanvas?.height?.toDouble() ?? deviceHeight;
 
     final scaleX = deviceWidth / campaignWidth;
     final scaleY = deviceHeight / campaignHeight;
@@ -594,6 +607,63 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
     if (mounted) setState(() {});
   }
 
+  /// When the current item started (a web app's `playbackInfo`).
+  DateTime _itemStartedAt = DateTime.now();
+  Timer? _appStopTimer;
+
+  AppPlayback _appPlaybackFor(MediaItem media) {
+    String? campaignName;
+    for (final c in widget.playerCampaigns) {
+      if (c.campaignId == widget.campaignId) {
+        campaignName = c.campaignName;
+        break;
+      }
+    }
+    return AppPlayback(
+      campaignId: widget.campaignId,
+      campaignName: campaignName,
+      durationSeconds: _effectiveMediaDurationSeconds(media),
+      startedAt: _itemStartedAt,
+    );
+  }
+
+  /// A web app's `stopThisItem`: its item ends after [delayMs], as on
+  /// Android and Windows. (Stopping the whole campaign is not offered.)
+  void _onAppStopRequested(int delayMs, bool stopParent) {
+    _appStopTimer?.cancel();
+    _appStopTimer = Timer(Duration(milliseconds: delayMs), () {
+      if (_isDisposed || !mounted) return;
+      _onMediaEnd();
+    });
+  }
+
+  /// Items skipped one after another without anything playing. Once every
+  /// item of the zone was skipped, the zone waits before looking again.
+  int _skipsInARow = 0;
+
+  /// Moves past the current item without showing it (its rules, an ad's
+  /// flight window, no creative yet). It used to re-check the same item every
+  /// 8 s and never move on, so a playlist A, B (ruled out), C played A and
+  /// then stayed blank: C never played. Now the next item starts at once, as
+  /// on Android and Windows; only when every item was skipped in a row does
+  /// the zone wait (blank) before looking again.
+  void _skipCurrentItem() {
+    _timer?.cancel();
+    _adSlotRecheckTimer?.cancel();
+    _skipsInARow++;
+    if (widget.mediaItems.length <= 1 || _skipsInARow >= widget.mediaItems.length) {
+      _skipsInARow = 0;
+      _scheduleAdSlotRecheck();
+      return;
+    }
+    // Not in the same frame: the next item may be skipped too.
+    _adSlotRecheckTimer = Timer(Duration.zero, () {
+      if (_isDisposed || !mounted || widget.mediaItems.isEmpty) return;
+      _currentMediaIndex = (_currentMediaIndex + 1) % widget.mediaItems.length;
+      _initializeNextMedia();
+    });
+  }
+
   void _scheduleAdSlotRecheck() {
     _adSlotRecheckTimer?.cancel();
     _adSlotRecheckTimer = Timer(const Duration(seconds: 8), () {
@@ -652,7 +722,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
   void didUpdateWidget(covariant VideoPlaylistWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.campaignId != widget.campaignId ||
-        oldWidget.mediaItems != widget.mediaItems ||
+        !sameMediaItems(oldWidget.mediaItems, widget.mediaItems) ||
         oldWidget.zoneId != widget.zoneId ||
         oldWidget.campaignCanPlay != widget.campaignCanPlay) {
       if (!widget.campaignCanPlay && oldWidget.campaignCanPlay) {}
@@ -676,6 +746,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
 
   void _resetState() {
     _currentMediaIndex = 0;
+    _skipsInARow = 0;
+    _adSlotRecheckTimer?.cancel();
     _timer?.cancel();
     _adPlaybackSessionKey = null;
     _adProofReported = false;
@@ -744,8 +816,17 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
           if (zoneBottom > maxY) maxY = zoneBottom.toDouble();
         }
 
-        final resW = linked?.resolution?.width?.toDouble();
-        final resH = linked?.resolution?.height?.toDouble();
+        // The nested campaign's own canvas when the backend sends it (so a
+        // portrait layout, or one whose zones stop short of its edges, keeps
+        // its shape), else the linked composition's size, else the furthest
+        // zone edge as before (see ZoneCanvas).
+        final nestedCanvas = ZoneCanvas.resolve(
+          canvas: media.canvas,
+          fallback: linked?.resolution,
+          zones: zones,
+        );
+        final resW = nestedCanvas?.width?.toDouble();
+        final resH = nestedCanvas?.height?.toDouble();
         final nestedCoordinateBaseWidth = (resW != null && resW > 0)
             ? resW
             : (maxX > 0 ? maxX : constraints.maxWidth);
@@ -878,6 +959,23 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
       return;
     }
 
+    // The ad's hourly cap (ad_slot.schedule.rules plays_per_hour), spread
+    // over the hour, as on Android and Windows. A capped-out ad is not a
+    // play: nothing is reported, and the zone moves on.
+    if (currentMedia.isAd) {
+      final blocked = AdPlayCounter.instance.blockReasonFor(
+          currentMedia.settings?.slotTimelineId,
+          currentMedia.adScheduleRules,
+          DateTime.now());
+      if (blocked != null) {
+        print('$yellow⏭️  AD: ${currentMedia.settings?.slotTimelineId} not played now ($blocked)$reset');
+        _stopMedia();
+        _skipCurrentItem();
+        if (mounted) setState(() {});
+        return;
+      }
+    }
+
     final mqttViewModel = Provider.of<MqttViewModel>(context, listen: false);
     final scheduleMedia = mediaItemIsAdSlot(_slotMediaForScheduleCheck())
         ? _slotMediaForScheduleCheck()
@@ -923,6 +1021,15 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
     if (shouldPlay) {
       _scheduleAllowsPlayback = true;
       _adScheduleFailReported = false;
+      _skipsInARow = 0;
+      _itemStartedAt = DateTime.now();
+      _appStopTimer?.cancel();
+      if (currentMedia.isAd) {
+        final slot = currentMedia.settings?.slotTimelineId;
+        if (slot != null && slot.isNotEmpty) {
+          AdPlayCounter.instance.recordStart(slot, DateTime.now());
+        }
+      }
       final effectiveDuration = _effectiveMediaDurationSeconds(currentMedia);
       print(
           '$green▶️  MEDIA: Loading and playing media (duration: $effectiveDuration seconds)$reset');
@@ -948,16 +1055,15 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
             errorMessage: 'restrictions_failed',
           );
         }
-        _scheduleAdSlotRecheck();
+        _skipCurrentItem();
       } else {
         _sendAdProofOfPlay(
           currentMedia,
           status: 'failed',
           errorMessage: 'restrictions_failed',
         );
-        // Same same-frame-loop risk as the ad-slot branch above for a
-        // non-ad item that permanently fails its restrictions.
-        _scheduleAdSlotRecheck();
+        // On to the next item; waits only when every item is ruled out.
+        _skipCurrentItem();
       }
       if (mounted) setState(() {});
     }
@@ -1091,7 +1197,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         print('[LOG] Ad slot blocked by flight schedule (${nextMedia.id})');
         _scheduleAllowsPlayback = false;
         _stopMedia();
-        _scheduleAdSlotRecheck();
+        _skipCurrentItem();
         if (mounted) setState(() {});
         return;
       }
@@ -1109,7 +1215,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         // _onMediaEnd() again -- nothing throttles it. Reuse the recheck
         // timer this file already uses for the analogous
         // "blocked by schedule" case instead of retrying same-frame.
-        _scheduleAdSlotRecheck();
+        _skipCurrentItem();
         if (mounted) setState(() {});
         return;
       }
@@ -1924,6 +2030,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
                   key: ValueKey(cacheKey),
                   media: webAppUrl,
                   onMediaEnd: _onMediaEnd,
+                  appPlayback: () => _appPlaybackFor(media),
+                  onStopRequested: _onAppStopRequested,
                 ),
               ),
             );
@@ -2952,10 +3060,18 @@ class WBViewWidget extends StatefulWidget {
   final String media;
   final VoidCallback onMediaEnd;
 
+  /// A web app item: what it plays as, for its app SDK (Linux).
+  final AppPlayback Function()? appPlayback;
+
+  /// The web app asked to end its item (`stopThisItem`).
+  final void Function(int delayMs, bool stopParent)? onStopRequested;
+
   const WBViewWidget({
     Key? key,
     required this.media,
     required this.onMediaEnd,
+    this.appPlayback,
+    this.onStopRequested,
   }) : super(key: key);
 
   @override
@@ -2987,7 +3103,11 @@ class _WBViewWidgetState extends State<WBViewWidget> {
     }
 
     if (Platform.isLinux) {
-      return LinuxWebView(url: targetUrl);
+      return LinuxWebView(
+        url: targetUrl,
+        appPlayback: widget.appPlayback,
+        onStopRequested: widget.onStopRequested,
+      );
     }
 
     // #region agent log
