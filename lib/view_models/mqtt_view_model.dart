@@ -16,6 +16,7 @@ import 'dart:math' as math;
 import 'dart:ui';
 import '../utils/mqtt_state.dart';
 import '../utils/player_recovery_policy.dart';
+import '../utils/mqtt_recovery_policy.dart';
 export '../utils/mqtt_state.dart';
 
 import 'package:digital_signage/utils/debug_log.dart' as debug;
@@ -1518,7 +1519,16 @@ class MqttViewModel extends ChangeNotifier {
   // Guards against a recovery tick firing while the previous attempt is
   // still in flight (each attempt does real network I/O and can outlast the
   // interval), which would otherwise stack overlapping connects.
-  bool _mqttConnecting = false;
+  bool _mqttConnectingFlag = false;
+  DateTime? _mqttConnectingSince;
+  bool get _mqttConnecting => _mqttConnectingFlag;
+  set _mqttConnecting(bool value) {
+    _mqttConnectingFlag = value;
+    _mqttConnectingSince = value ? DateTime.now() : null;
+  }
+
+  /// When the MQTT connection was first seen down (null while connected).
+  DateTime? _mqttDownSince;
   Timer? _networkRecoveryTimer;
   // Whether a connect attempt has failed and not yet succeeded. This, not
   // _state, is what the recovery timer stops on -- see _startNetworkRecovery.
@@ -1690,8 +1700,11 @@ class MqttViewModel extends ChangeNotifier {
 
   static const Duration _watchdogInterval = Duration(seconds: 30);
 
-  /// How often a connected player repeats its retained `online` status.
-  static const Duration _presenceBeatInterval = Duration(minutes: 5);
+  /// How often a connected player repeats its retained `online` status:
+  /// every watchdog tick (30 s), as on Android, so the CMS sees the screen
+  /// online and the backend can time out a silent one in minutes. A little
+  /// under the tick, so timer jitter never skips a beat.
+  static const Duration _presenceBeatInterval = Duration(seconds: 25);
   DateTime _lastPresenceBeat = DateTime.now();
 
   void _startPresenceWatchdog() {
@@ -1710,6 +1723,9 @@ class MqttViewModel extends ChangeNotifier {
       // still catching a suspend of only a minute.
       final wokeFromSleep = gap > _watchdogInterval * 2;
       final connected = _mqttClientService.isConnected;
+      _mqttDownSince = connected ? null : (_mqttDownSince ?? now);
+
+      if (!connected && Platform.isLinux) await _restartIfStuck(now);
 
       if (!wokeFromSleep && connected) {
         // Presence was published once per connect. If the CMS missed that
@@ -1728,9 +1744,17 @@ class MqttViewModel extends ChangeNotifier {
       // client underneath it would abort a connection that was about to
       // succeed, and both timers would then keep resetting each other.
       if (_mqttConnecting) {
-        _debugLog('presence watchdog: SKIPPED, a connect is already in '
-            'flight');
-        return;
+        // A connect that never finishes would otherwise hold the watchdog off
+        // for good, and the screen would never come back on its own.
+        if (MqttRecoveryPolicy.connectIsStuck(now, _mqttConnectingSince)) {
+          _debugLog('presence watchdog: connect stuck since '
+              '$_mqttConnectingSince -- no longer waiting for it');
+          _mqttConnecting = false;
+        } else {
+          _debugLog('presence watchdog: SKIPPED, a connect is already in '
+              'flight');
+          return;
+        }
       }
 
       _debugLog('presence watchdog: '
@@ -1743,6 +1767,54 @@ class MqttViewModel extends ChangeNotifier {
       await _mqttClientService.resetClient();
       await _reconnectSession();
     });
+  }
+
+  static const _mqttRestartKey = 'linux_mqtt_stuck_restart_at';
+
+  /// The watchdog's last resort (see MqttRecoveryPolicy): a player that has
+  /// been disconnected for 5 minutes while the server answers over HTTPS
+  /// restarts its process, which systemd starts again at once.
+  Future<void> _restartIfStuck(DateTime now) async {
+    final down = _mqttDownSince;
+    if (down == null || now.difference(down) < MqttRecoveryPolicy.restartAfter) return;
+    final supervised = MqttRecoveryPolicy.supervisedBy(Platform.environment);
+    if (!supervised) return;
+    final prefs = await SharedPreferences.getInstance();
+    final lastMs = prefs.getInt(_mqttRestartKey);
+    final lastRestart = lastMs == null ? null : DateTime.fromMillisecondsSinceEpoch(lastMs);
+    if (lastRestart != null && now.difference(lastRestart) < MqttRecoveryPolicy.minGap) return;
+    final reachable = await _serverAnswers();
+    if (!MqttRecoveryPolicy.shouldRestart(
+      now: now,
+      disconnectedSince: down,
+      lastRestart: lastRestart,
+      supervised: supervised,
+      serverReachable: reachable,
+    )) {
+      return;
+    }
+    await prefs.setInt(_mqttRestartKey, now.millisecondsSinceEpoch);
+    await _debugLog('presence watchdog: disconnected since $down while the '
+        'server answers -- restarting the player');
+    // The player service restarts on exit (Restart=always).
+    exit(1);
+  }
+
+  /// Whether this build's backend answers over HTTPS at all (any HTTP status).
+  Future<bool> _serverAnswers() async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final request = await client
+          .getUrl(Uri.parse(baseurl))
+          .timeout(const Duration(seconds: 10));
+      final response = await request.close().timeout(const Duration(seconds: 10));
+      await response.drain<void>();
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      client.close(force: true);
+    }
   }
 
   /// Re-establishes the MQTT session (connect, resubscribe, republish device

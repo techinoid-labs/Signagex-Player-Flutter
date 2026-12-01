@@ -1,9 +1,11 @@
 import 'dart:io';
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:mqtt5_client/mqtt5_client.dart';
 import 'package:mqtt5_client/mqtt5_server_client.dart';
@@ -14,6 +16,43 @@ import 'package:digital_signage/utils/globle_variable.dart';
 const String mqttBroker = 'api.signagex.ai';
 const int mqttPort = 443;
 const String mqttWebSocketPath = '/mqtt';
+
+/// Seconds between MQTT keep-alive pings, sent in the CONNECT message so the
+/// broker also drops a dead connection (and publishes the Last Will).
+int mqttKeepAliveSeconds() => Platform.isLinux ? 30 : 60;
+
+/// A random id: hex of [bytes] random bytes.
+String randomHexId([int bytes = 8]) {
+  final random = Random.secure();
+  return List.generate(bytes, (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+}
+
+/// The presence messages on `{code}/player_status`. Each names the
+/// connection ([session]), so the backend can tell an older connection's
+/// Last Will (published when that connection finally dies, possibly after
+/// the screen reconnected) from a real `offline`.
+Map<String, Object> onlineStatusPayload(String session, DateTime now) =>
+    {'status': 'online', 'session': session, 'ts': now.millisecondsSinceEpoch};
+
+Map<String, Object> offlineWillPayload(String session, DateTime connectedAt) =>
+    {'status': 'offline', 'session': session, 'connected_at': connectedAt.millisecondsSinceEpoch};
+
+/// The MQTT client id: one per device, kept across restarts. A new
+/// `flutter_client_<time>` id on every connect let the old session linger on
+/// the broker next to the new one until its Last Will fired.
+Future<String> stableClientId({SharedPreferences? prefs}) async {
+  const key = 'mqtt_client_id_v1';
+  try {
+    final store = prefs ?? await SharedPreferences.getInstance();
+    final saved = store.getString(key);
+    if (saved != null && saved.isNotEmpty) return saved;
+    final id = 'sx_linux_${randomHexId()}';
+    await store.setString(key, id);
+    return id;
+  } catch (_) {
+    return 'flutter_client_${DateTime.now().millisecondsSinceEpoch}';
+  }
+}
 
 class MqttClientService {
   late MqttServerClient _client;
@@ -44,6 +83,9 @@ class MqttClientService {
   /// republished after an automatic reconnect -- see _onAutoReconnected.
   String? _playerCode;
 
+  /// This connection's id, in its presence messages (see onlineStatusPayload).
+  String _session = randomHexId();
+
   final MqttServerClient Function()? _clientFactory;
 
   MqttClientService({MqttServerClient Function()? clientFactory})
@@ -68,7 +110,7 @@ class MqttClientService {
 
     _client.websocketProtocols = ['mqtt'];
 
-    _client.keepAlivePeriod = Platform.isLinux ? 30 : 60;
+    _client.keepAlivePeriod = mqttKeepAliveSeconds();
     // Without a response deadline, a socket on the old Wi-Fi address can
     // remain "connected" forever. The presence watchdog then never retries.
     // Force a reconnect if the Linux player's next PING receives no PONG;
@@ -203,14 +245,22 @@ class MqttClientService {
         }
       } catch (e) {}
 
+      // keepAliveFor: this message replaces the client's default one, and it
+      // used to leave the keep-alive at 0. The broker then never dropped a
+      // dead connection: a screen could sit "connected" to nothing for hours
+      // and its Last Will fired whenever the socket finally failed.
+      _session = randomHexId();
+      final connectedAt = DateTime.now();
       final connMessage = MqttConnectMessage()
-          .withClientIdentifier(
-              'flutter_client_${DateTime.now().millisecondsSinceEpoch}')
+          .withClientIdentifier(Platform.isLinux
+              ? await stableClientId()
+              : 'flutter_client_${DateTime.now().millisecondsSinceEpoch}')
+          .keepAliveFor(mqttKeepAliveSeconds())
           .startClean();
 
       if (playerCode != null && playerCode.isNotEmpty) {
         final willPayload = Uint8Buffer()
-          ..addAll(utf8.encode(jsonEncode({'status': 'offline'})));
+          ..addAll(utf8.encode(jsonEncode(offlineWillPayload(_session, connectedAt))));
         connMessage
             .will()
             .withWillTopic('$playerCode/player_status')
@@ -309,7 +359,7 @@ class MqttClientService {
   void _publishOnlineStatus(String playerCode) {
     try {
       final buffer = Uint8Buffer()
-        ..addAll(utf8.encode(jsonEncode({'status': 'online'})));
+        ..addAll(utf8.encode(jsonEncode(onlineStatusPayload(_session, DateTime.now()))));
       _client.publishMessage(
         '$playerCode/player_status',
         MqttQos.atLeastOnce,
