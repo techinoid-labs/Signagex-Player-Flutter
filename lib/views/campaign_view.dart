@@ -17,11 +17,22 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 import 'package:digital_signage/services/kiosk_campaign.dart' show KioskCampaignService;
 import 'package:digital_signage/services/kiosk_video_pause.dart';
+import 'package:digital_signage/services/content_pop.dart';
+import 'package:digital_signage/services/app_sdk.dart';
+import 'package:digital_signage/services/data_feed_binding.dart';
+import 'package:digital_signage/widgets/feed_bound.dart';
+import 'dart:collection' show UnmodifiableListView;
 import 'package:digital_signage/models/ad_proof_of_play_model.dart';
 import 'package:digital_signage/models/compaign_model.dart';
 import 'package:digital_signage/utils/constants.dart';
 import 'package:digital_signage/utils/debug_log.dart' as debug;
 import 'package:digital_signage/utils/log_format.dart';
+import 'package:digital_signage/utils/zone_canvas.dart';
+import 'package:digital_signage/utils/ad_frequency.dart';
+import 'package:digital_signage/utils/web_page_retry.dart';
+import 'package:digital_signage/utils/web_stall_policy.dart';
+import 'package:flutter_phoenix/flutter_phoenix.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../view_models/mqtt_view_model.dart';
 import '../views/downloading_screen.dart';
@@ -517,10 +528,12 @@ class _CampaignViewState extends State<CampaignView> {
         }
       } else {
         print('$yellow⚠️  CAMPAIGN: No restrictions configured$reset');
+        // Nothing restricts it, so it plays (Android/Linux). Only an old-style
+        // schedule (period) without rules still waits for the rotation check.
+        campaignCanPlay = campaignSchedule?.period == null;
         _debugLog(
             'campaignId=${campaign.campaignId} alwaysPlay=false and no restrictions '
-            'configured -- campaignCanPlay=false (Campaign Not Scheduled screen)');
-        campaignCanPlay = false;
+            '-- campaignCanPlay=$campaignCanPlay');
       }
     }
 
@@ -606,8 +619,8 @@ class _CampaignViewState extends State<CampaignView> {
             Image.asset(
               "assets/images/background.png",
               fit: BoxFit.cover,
-              height: MediaQuery.of(context).size.height,
-              width: MediaQuery.of(context).size.width,
+              height: double.infinity,
+              width: double.infinity,
             ),
             const Center(
               child: Column(
@@ -738,33 +751,57 @@ class _CampaignViewState extends State<CampaignView> {
     return IgnorePointer(child: Stack(children: children));
   }
 
+  // Laid out in the space this widget is actually given. Under a 90/270
+  // degree CMS rotation that is the rotated box, which MediaQuery (the
+  // unrotated window) does not report: the zones were sized for the window
+  // and ran off a rotated screen. LayoutBuilder also lays them out again
+  // whenever that space changes, such as a rotation while playing.
   Widget _buildZones(
     PlayerCampaign campaign,
     List<Campaign> playerCampaigns,
     bool campaignCanPlay,
   ) {
-    final screenSize = MediaQuery.of(context).size;
-    final deviceWidth = screenSize.width;
-    final deviceHeight = screenSize.height;
-
-    final campaignWidth = campaign.resolution?.width?.toDouble() ?? deviceWidth;
-    final campaignHeight =
-        campaign.resolution?.height?.toDouble() ?? deviceHeight;
-
-    // A single uniform scale (the smaller of the two independent axis
-    // ratios) keeps every zone/shape's proportions correct -- matching the
-    // CMS exactly -- instead of stretching x and y independently, which
-    // distorts circles into ellipses and squares into rectangles whenever
-    // the campaign's designed resolution doesn't share the device's aspect
-    // ratio. Any leftover space is centered as letterbox/pillarbox bars.
-    final uniformScale = min(
-      deviceWidth / campaignWidth,
-      deviceHeight / campaignHeight,
+    return LayoutBuilder(
+      builder: (context, constraints) => _buildZonesIn(
+        campaign,
+        playerCampaigns,
+        campaignCanPlay,
+        layoutArea(constraints, context),
+      ),
     );
-    final scaleX = uniformScale;
-    final scaleY = uniformScale;
-    final offsetX = (deviceWidth - campaignWidth * uniformScale) / 2;
-    final offsetY = (deviceHeight - campaignHeight * uniformScale) / 2;
+  }
+
+  Widget _buildZonesIn(
+    PlayerCampaign campaign,
+    List<Campaign> playerCampaigns,
+    bool campaignCanPlay,
+    Size area,
+  ) {
+    final deviceWidth = area.width;
+    final deviceHeight = area.height;
+
+    // The layout's own canvas (portrait layouts included), else the older
+    // resolution -- see ZoneCanvas. With neither, the screen size as before.
+    final zoneCanvas = (campaign.canvas == null && campaign.resolution == null)
+        ? null
+        : ZoneCanvas.resolve(
+            canvas: campaign.canvas,
+            fallback: campaign.resolution,
+            zones: campaign.zones,
+          );
+    final campaignWidth = zoneCanvas?.width?.toDouble() ?? deviceWidth;
+    final campaignHeight = zoneCanvas?.height?.toDouble() ?? deviceHeight;
+
+    // The layout is stretched to fill the screen, each axis on its own, as
+    // the Android and Linux players do: the content's owner matches the
+    // layout to the screen, and a mismatch must never leave bars. (A single
+    // uniform scale used to centre the layout with white bars around it.)
+    // Font sizes use the smaller axis so text never overflows its box.
+    final scaleX = deviceWidth / campaignWidth;
+    final scaleY = deviceHeight / campaignHeight;
+    final fontScale = min(scaleX, scaleY);
+    const offsetX = 0.0;
+    const offsetY = 0.0;
 
     print("Campaign resolution: ${campaignWidth}x${campaignHeight}");
     print("Device resolution: ${deviceWidth}x${deviceHeight}");
@@ -814,7 +851,7 @@ class _CampaignViewState extends State<CampaignView> {
               campaignSchedule: campaign.campaignSchedule,
               coordinateBaseWidth: campaignWidth,
               coordinateBaseHeight: campaignHeight,
-              fontScale: scaleY,
+              fontScale: fontScale,
             );
 
             return Positioned(
@@ -838,6 +875,42 @@ class _CampaignViewState extends State<CampaignView> {
       ),
     );
   }
+}
+
+/// The space content is laid out in: the constraints this widget was given
+/// (already the rotated box under a CMS rotation), or the window with the
+/// rotation applied when a side is unbounded.
+Size layoutArea(BoxConstraints constraints, BuildContext context) {
+  final window = playbackAreaSize(MediaQuery.of(context).size);
+  return Size(
+    constraints.hasBoundedWidth ? constraints.maxWidth : window.width,
+    constraints.hasBoundedHeight ? constraints.maxHeight : window.height,
+  );
+}
+
+/// Whether two zone item lists hold the same items.
+///
+/// Compared by content, not by list identity: nested zones are given a
+/// freshly built list on every rebuild of their parent, so the identity check
+/// restarted every nested campaign's zones from their first item whenever the
+/// screen rebuilt (every few seconds, on any status update). A real change
+/// (a republish with other items or settings) still differs and restarts.
+bool sameMediaItems(List<MediaItem> a, List<MediaItem> b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (identical(a[i], b[i])) continue;
+    if (jsonEncode(a[i].toJson()) != jsonEncode(b[i].toJson())) return false;
+  }
+  return true;
+}
+
+/// An image or video being counted for content proof of play.
+class _ContentPlay {
+  _ContentPlay(this.media, this.startedAt, this.expectedSeconds);
+  final MediaItem media;
+  final DateTime startedAt;
+  final int expectedSeconds;
 }
 
 /// The CMS animation on a composition object. Each object is one zone with
@@ -868,18 +941,28 @@ class InteractivityContentView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final mqttViewModel = Provider.of<MqttViewModel>(context, listen: false);
-    final screenSize = MediaQuery.of(context).size;
-    final campaignWidth =
-        campaign.resolution?.width?.toDouble() ?? screenSize.width;
-    final campaignHeight =
-        campaign.resolution?.height?.toDouble() ?? screenSize.height;
-    final scale = min(
-      screenSize.width / campaignWidth,
-      screenSize.height / campaignHeight,
+    // The rotated box under a CMS rotation, like CampaignView._buildZones.
+    return LayoutBuilder(
+      builder: (context, constraints) =>
+          _buildIn(context, layoutArea(constraints, context)),
     );
-    final offsetX = (screenSize.width - campaignWidth * scale) / 2;
-    final offsetY = (screenSize.height - campaignHeight * scale) / 2;
+  }
+
+  Widget _buildIn(BuildContext context, Size screenSize) {
+    final mqttViewModel = Provider.of<MqttViewModel>(context, listen: false);
+    final zoneCanvas = (campaign.canvas == null && campaign.resolution == null)
+        ? null
+        : ZoneCanvas.resolve(
+            canvas: campaign.canvas,
+            fallback: campaign.resolution,
+            zones: campaign.zones,
+          );
+    final campaignWidth = zoneCanvas?.width?.toDouble() ?? screenSize.width;
+    final campaignHeight = zoneCanvas?.height?.toDouble() ?? screenSize.height;
+    // Stretched to fill the screen, as CampaignView._buildZones does.
+    final scaleX = screenSize.width / campaignWidth;
+    final scaleY = screenSize.height / campaignHeight;
+    final fontScale = min(scaleX, scaleY);
     final playerCampaigns = <Campaign>[
       ...?mqttViewModel.campaignModel?.data?.playerCampaigns,
       campaign,
@@ -899,13 +982,13 @@ class InteractivityContentView extends StatelessWidget {
             campaignSchedule: campaign.campaignSchedule,
             coordinateBaseWidth: campaignWidth,
             coordinateBaseHeight: campaignHeight,
-            fontScale: scale,
+            fontScale: fontScale,
           );
           return Positioned(
-            left: (zone.x ?? 0) * scale + offsetX,
-            top: (zone.y ?? 0) * scale + offsetY,
-            width: (zone.width ?? 0) * scale,
-            height: (zone.height ?? 0) * scale,
+            left: (zone.x ?? 0) * scaleX,
+            top: (zone.y ?? 0) * scaleY,
+            width: (zone.width ?? 0) * scaleX,
+            height: (zone.height ?? 0) * scaleY,
             child: (zone.rotation == null || zone.rotation == 0)
                 ? zoneWidget
                 : Transform.rotate(
@@ -956,6 +1039,73 @@ class VideoPlaylistWidget extends StatefulWidget {
 class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
   int _currentMediaIndex = 0;
   Timer? _timer;
+
+  /// The item at this index was skipped (its rules, the campaign's rules, an
+  /// ad's window or cap): the zone shows nothing for it, never the item.
+  int? _skippedIndex;
+
+  /// Items skipped one after another; once every item was, the zone waits
+  /// before looking again instead of spinning.
+  int _skipsInARow = 0;
+
+  // Content proof of play: the image/video on screen now, and the timer that
+  // counts a single-item zone's plays (such a zone never moves on).
+  _ContentPlay? _contentPlay;
+  Timer? _contentPopTimer;
+
+  // For web apps' playbackInfo: when the current item started, its length.
+  DateTime _itemStartedAt = DateTime.now();
+  int? _itemSeconds;
+
+  AppPlayback _appPlayback() {
+    Campaign? campaign;
+    for (final c in widget.playerCampaigns) {
+      if (c.campaignId == widget.campaignId) {
+        campaign = c;
+        break;
+      }
+    }
+    return AppPlayback(
+      campaignId: widget.campaignId,
+      campaignName: campaign?.campaignName,
+      campaignTags: campaign?.campaignTags ?? const [],
+      durationSeconds: _itemSeconds,
+      reasonType: widget.zoneId.startsWith('interactivity_') ? 'unknown' : 'time',
+      startedAt: _itemStartedAt,
+    );
+  }
+
+  /// A composition element bound to a data feed shows the live value,
+  /// cycling through the feed's rows as the CMS editor does (ported from the
+  /// Linux player, which follows Android); anything else is built with its
+  /// saved [fallback]. The backend already sends the current value, so this
+  /// only adds the cycling and the 60 s refresh.
+  Widget _feedBound(MediaItem media, String fallback, Widget Function(String) builder) {
+    final binding = FeedBinding.fromJson(media.dataFeed);
+    if (binding == null) return builder(fallback);
+    return FeedBound(
+      binding: binding,
+      elementId: media.id ?? '',
+      fallback: fallback,
+      builder: builder,
+    );
+  }
+
+  /// `signage.stopThisItem`: end this item [delayMs] from now (unless it has
+  /// already moved on); with [stopParent] the whole campaign moves on.
+  void _stopWebAppItem(int delayMs, bool stopParent) {
+    final index = _currentMediaIndex;
+    final startedAt = _itemStartedAt;
+    Timer(Duration(milliseconds: delayMs), () {
+      if (!mounted || _isDisposed) return;
+      if (_currentMediaIndex != index || _itemStartedAt != startedAt) return;
+      if (stopParent) {
+        _mqttViewModel?.stopCurrentCampaign();
+      } else {
+        _onMediaEnd();
+      }
+    });
+  }
   Timer? _restrictionCheckTimer;
   double _opacity = 1.0;
   VideoPlayerController? _videoController;
@@ -1034,7 +1184,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
       if (restrictions != null && restrictions.isNotEmpty) {
         canPlay = mqttViewModel.checkRestrictions(restrictions);
       } else {
-        canPlay = false;
+        // Nothing restricts it: it plays (same rule as _buildScreen).
+        canPlay = widget.campaignSchedule?.period == null;
       }
     }
 
@@ -1063,7 +1214,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
   void didUpdateWidget(covariant VideoPlaylistWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.campaignId != widget.campaignId ||
-        oldWidget.mediaItems != widget.mediaItems ||
+        !sameMediaItems(oldWidget.mediaItems, widget.mediaItems) ||
         oldWidget.zoneId != widget.zoneId ||
         oldWidget.campaignCanPlay != widget.campaignCanPlay) {
       if (!widget.campaignCanPlay && oldWidget.campaignCanPlay) {}
@@ -1104,6 +1255,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
 
   void _resetState() {
     _currentMediaIndex = 0;
+    _skippedIndex = null;
+    _skipsInARow = 0;
     _timer?.cancel();
     _adPlaybackSessionKey = null;
     _adProofReported = false;
@@ -1189,8 +1342,17 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
           if (zoneBottom > maxY) maxY = zoneBottom.toDouble();
         }
 
-        final resW = linked?.resolution?.width?.toDouble();
-        final resH = linked?.resolution?.height?.toDouble();
+        // The nested campaign's own canvas when the backend sends it (so a
+        // portrait layout, or one whose zones stop short of its edges, keeps
+        // its shape), else the linked composition's size, else the furthest
+        // zone edge as before -- see ZoneCanvas.
+        final nestedCanvas = ZoneCanvas.resolve(
+          canvas: media.canvas,
+          fallback: linked?.resolution,
+          zones: zones,
+        );
+        final resW = nestedCanvas?.width?.toDouble();
+        final resH = nestedCanvas?.height?.toDouble();
         final nestedCoordinateBaseWidth = (resW != null && resW > 0)
             ? resW
             : (maxX > 0 ? maxX : constraints.maxWidth);
@@ -1198,21 +1360,14 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
             ? resH
             : (maxY > 0 ? maxY : constraints.maxHeight);
 
-        // Same reasoning as the top-level _buildZones: a single uniform
-        // scale keeps every nested zone/shape's proportions correct instead
-        // of stretching x and y independently, which distorts circles into
-        // ellipses etc. whenever the linked composition's own resolution
-        // doesn't share the parent zone box's aspect ratio.
-        final nestedUniformScale = min(
-          constraints.maxWidth / nestedCoordinateBaseWidth,
-          constraints.maxHeight / nestedCoordinateBaseHeight,
-        );
-        final scaleX = nestedUniformScale;
-        final scaleY = nestedUniformScale;
-        final nestedOffsetX =
-            (constraints.maxWidth - nestedCoordinateBaseWidth * nestedUniformScale) / 2;
-        final nestedOffsetY =
-            (constraints.maxHeight - nestedCoordinateBaseHeight * nestedUniformScale) / 2;
+        // Stretched to fill the zone, each axis on its own, as at the top
+        // level and on Android and Linux: a nested layout of another shape
+        // fills its zone instead of sitting between bars.
+        final scaleX = constraints.maxWidth / nestedCoordinateBaseWidth;
+        final scaleY = constraints.maxHeight / nestedCoordinateBaseHeight;
+        final fontScale = min(scaleX, scaleY);
+        const nestedOffsetX = 0.0;
+        const nestedOffsetY = 0.0;
 
         print("═══════════════════════════════════════════════════════════");
         print("Nested zones in zone ${widget.zoneId}:");
@@ -1254,7 +1409,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
                 campaignSchedule: widget.campaignSchedule,
                 coordinateBaseWidth: nestedCoordinateBaseWidth,
                 coordinateBaseHeight: nestedCoordinateBaseHeight,
-                fontScale: scaleY,
+                fontScale: fontScale,
               );
 
               return Positioned(
@@ -1366,6 +1521,22 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
       return;
     }
 
+    // The ad's hourly cap (ad_slot.schedule.rules plays_per_hour), spread
+    // over the hour, as on Android. A capped-out ad is not a play: nothing is
+    // reported, and the lane moves on.
+    if (currentMedia.isAd) {
+      final blocked = AdPlayCounter.instance.blockReasonFor(
+          currentMedia.settings?.slotTimelineId,
+          currentMedia.adScheduleRules,
+          DateTime.now());
+      if (blocked != null) {
+        _debugLog('zone=${widget.zoneId} ad ${currentMedia.settings?.slotTimelineId} '
+            'not played now: $blocked');
+        _skipMediaAfterDelay();
+        return;
+      }
+    }
+
     // Missing schedule = play (SignageX layers often omit schedule on stickers/compositions).
     if (currentMedia.schedule == null ||
         (currentMedia.schedule?.alwaysPlay ?? false)) {
@@ -1391,6 +1562,12 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         } else {
           print('$red❌ MEDIA: Restrictions FAILED → Media cannot play$reset');
         }
+      } else if (currentMedia.schedule?.period == null) {
+        // Nothing restricts this item: it plays, as on Android and Linux. It
+        // used to be skipped as "no schedule configured".
+        shouldPlay = true;
+        _debugLog('zone=${widget.zoneId} id=${currentMedia.id} '
+            'alwaysPlay=false, no rules -> plays');
       } else {
         print(
             '$yellow⚠️  MEDIA: No restrictions configured and alwaysPlay = false$reset');
@@ -1411,7 +1588,18 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         '$magenta═══════════════════════════════════════════════════════════$reset');
 
     if (shouldPlay) {
+      _skippedIndex = null;
+      _skipsInARow = 0;
       final effectiveDuration = _effectiveMediaDurationSeconds(currentMedia);
+      _itemStartedAt = DateTime.now();
+      _itemSeconds = effectiveDuration;
+      _beginContentPlay(currentMedia, effectiveDuration);
+      if (currentMedia.isAd) {
+        final slot = currentMedia.settings?.slotTimelineId;
+        if (slot != null && slot.isNotEmpty) {
+          AdPlayCounter.instance.recordStart(slot, DateTime.now());
+        }
+      }
       print(
           '$green▶️  MEDIA: Loading and playing media (duration: $effectiveDuration seconds)$reset');
       _debugLog(
@@ -1458,12 +1646,90 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
     return int.tryParse(parts.last) ?? int.tryParse(widget.zoneId) ?? 0;
   }
 
+  /// Starts counting [media] for content proof of play, when it is a library
+  /// image or video (it has an `item_id`).
+  void _beginContentPlay(MediaItem media, int seconds) {
+    _finishContentPlay();
+    _contentPopTimer?.cancel();
+    _contentPopTimer = null;
+    final type = (media.mediaType ?? '').toLowerCase();
+    if (media.isAd ||
+        _isNestedCampaign(media) ||
+        media.itemId == null ||
+        !(type.startsWith('image') || type.startsWith('video'))) {
+      return;
+    }
+    final expected = seconds > 0 ? seconds : 15;
+    _contentPlay = _ContentPlay(media, DateTime.now(), expected);
+    if (widget.mediaItems.length <= 1) {
+      // One item: it stays on screen, so a play is counted each time its
+      // duration has passed (a looping video counts once per loop).
+      _contentPopTimer = Timer.periodic(Duration(seconds: expected), (_) {
+        final play = _contentPlay;
+        if (play == null || _isDisposed) return;
+        _finishContentPlay();
+        _contentPlay = _ContentPlay(play.media, DateTime.now(), play.expectedSeconds);
+      });
+    }
+  }
+
+  /// Ends the current play: `completed` once 90% of its time was on screen,
+  /// otherwise `partial`. Under a second on screen is not a play.
+  void _finishContentPlay() {
+    final play = _contentPlay;
+    _contentPlay = null;
+    if (play == null) return;
+    final shown =
+        DateTime.now().difference(play.startedAt).inMilliseconds / 1000.0;
+    if (shown < 1) return;
+    final complete = shown >= play.expectedSeconds * 0.9;
+    unawaited(ContentProofOfPlay.instance.record(
+      itemId: play.media.itemId,
+      status: complete ? 'completed' : 'partial',
+      seconds: shown,
+      completionPercent: complete
+          ? null
+          : (shown * 100 / play.expectedSeconds).round().clamp(0, 99),
+      reason: _contentPlayReason,
+      zoneId: _parseZoneId(),
+      campaignId: widget.campaignId,
+    ));
+  }
+
+  /// An image or video that should have played but could not be loaded.
+  void _failContentPlay(MediaItem media, String error) {
+    if (identical(_contentPlay?.media, media)) _contentPlay = null;
+    final type = (media.mediaType ?? '').toLowerCase();
+    if (media.isAd ||
+        media.itemId == null ||
+        !(type.startsWith('image') || type.startsWith('video'))) {
+      return;
+    }
+    unawaited(ContentProofOfPlay.instance.record(
+      itemId: media.itemId,
+      status: 'failed',
+      seconds: 0,
+      errorMessage: error,
+      reason: _contentPlayReason,
+      zoneId: _parseZoneId(),
+      campaignId: widget.campaignId,
+    ));
+  }
+
+  String get _contentPlayReason =>
+      widget.zoneId.startsWith('interactivity_') ? 'trigger' : 'scheduled';
+
   Future<void> _sendAdProofOfPlay(
     MediaItem adMedia, {
     required String status,
     int? completionPercent,
     String? errorMessage,
   }) async {
+    // Every load failure in this widget is reported through here; for a
+    // library image or video it is also a failed content play.
+    if (status == 'failed' && errorMessage == 'creative_load_error') {
+      _failContentPlay(adMedia, 'could not load ${adMedia.mediaType ?? 'media'}');
+    }
     if (!adMedia.isAd) return;
 
     // W17: both terminal outcomes ('completed' and 'failed') must be
@@ -1866,9 +2132,20 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
   // 50+ minutes straight on an ad slot with no creative assigned yet,
   // starving the rest of the app (including other zones' WebViews/videos)
   // of event-loop time.
+  /// Moves past the current item without showing it.
+  ///
+  /// The zone used to wait 3 seconds with the skipped item on screen, so an
+  /// item its rules (device tags, dates, times...) ruled out still showed for
+  /// 3 seconds every round, and every skip held up the items after it. Now
+  /// the next item starts at once, as on Android; only when every item was
+  /// skipped in a row does the zone wait [delay] (blank) before looking again.
   void _skipMediaAfterDelay({Duration delay = const Duration(seconds: 3)}) {
     _timer?.cancel();
-    _timer = Timer(delay, () {
+    _finishContentPlay();
+    _skippedIndex = _currentMediaIndex;
+    _skipsInARow++;
+    final wait = _skipsInARow >= widget.mediaItems.length ? delay : Duration.zero;
+    _timer = Timer(wait, () {
       if (!mounted) return;
       _onMediaEnd();
     });
@@ -1876,6 +2153,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
 
   void _onMediaEnd() {
     _timer?.cancel();
+    _finishContentPlay();
 
     if (_videoController != null) {
       _videoController!.removeListener(_checkVideoPlaybackDuration);
@@ -1980,6 +2258,9 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         'campaignId=${widget.campaignId ?? "N/A"} mediaIndex=$_currentMediaIndex '
         'hadVideoController=${_videoController != null}');
     _isDisposed = true;
+    // Cut short by a campaign change, a trigger, a schedule end...
+    _finishContentPlay();
+    _contentPopTimer?.cancel();
     KioskCampaignService.instance.removeListener(_onKioskChanged);
     _timer?.cancel();
     _restrictionCheckTimer?.cancel();
@@ -2001,6 +2282,11 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
     if (_currentMediaIndex < 0 ||
         _currentMediaIndex >= widget.mediaItems.length) {
       _currentMediaIndex = 0;
+    }
+
+    // Skipped (rules, window, cap): it must not appear, not even for a moment.
+    if (_skippedIndex == _currentMediaIndex) {
+      return const ColoredBox(color: Color(0xFF000000), child: SizedBox.expand());
     }
 
     MediaItem currentMedia = _resolvedMediaAt(_currentMediaIndex);
@@ -2321,7 +2607,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
     // mqtt_view_model.dart for the matching fix on the download side.
     final remoteUrl = Uri.encodeFull((effectiveStickerUrl.startsWith('/') &&
             !effectiveStickerUrl.startsWith('//'))
-        ? 'https://$apiHost$effectiveStickerUrl'
+        ? '$apiOrigin$effectiveStickerUrl'
         : effectiveStickerUrl);
 
     return SizedBox.expand(
@@ -2366,14 +2652,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
           widget.playerCampaigns,
         );
         if (linked?.zones != null && linked!.zones!.isNotEmpty) {
-          nestedMedia = MediaItem(
-            id: source.id,
-            settings: source.settings,
-            schedule: source.schedule,
-            mediaType: source.mediaType,
-            mediaUrl: source.mediaUrl,
-            zones: linked.zones,
-          );
+          nestedMedia = source.copyWith(zones: linked.zones);
         }
       }
       final zoneCount = nestedMedia.zones?.length ?? 0;
@@ -2404,6 +2683,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
                   key: _webAppKeyForStableId(stableId),
                   media: mediaUrl,
                   onMediaEnd: _onMediaEnd,
+                  playback: _appPlayback,
+                  onStopThisItem: _stopWebAppItem,
                   onPageReady: () => _readyWebAppStableIds.add(stableId),
                 ),
               ),
@@ -2442,6 +2723,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
                   key: _webAppKeyForStableId(stableId),
                   media: mediaUrl,
                   onMediaEnd: _onMediaEnd,
+                  playback: _appPlayback,
+                  onStopThisItem: _stopWebAppItem,
                   onPageReady: () => _readyWebAppStableIds.add(stableId),
                 ),
               ),
@@ -2473,10 +2756,13 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         _webViewWidgetBuilders[cacheKey] = () => RepaintBoundary(
               key: ValueKey(cacheKey),
               child: SizedBox.expand(
-                child: TextWidget(
+                child: _feedBound(media, media.settings?.text ?? '', (text) => TextWidget(
                   key: ValueKey(cacheKey),
-                  html: media.settings?.html ?? '',
-                  text: media.settings?.text ?? '',
+                  // A bound element shows the feed value as plain text.
+                  html: FeedBinding.fromJson(media.dataFeed) != null
+                      ? ''
+                      : media.settings?.html ?? '',
+                  text: text,
                   onTextEnd: _onMediaEnd,
                   transitionType: media.settings?.transition ?? 'none',
                   fontSize: scaledFontSize,
@@ -2484,7 +2770,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
                   fill: media.settings?.fill,
                   strokeWidth: scaledStrokeWidth,
                   shadowBlur: scaledShadowBlur,
-                ),
+                )),
               ),
             );
       }
@@ -2546,9 +2832,10 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
     if (mediaType.startsWith('image')) {
       print(
           "[LOG] _buildMediaWidget - Building ImageWidget for image type: $mediaType");
-      return ImageWidget(
-        key: ValueKey(media.id ?? ''),
-        filePath: mediaUrl,
+      // A feed-bound image takes its source from the feed (as on Android).
+      return _feedBound(media, mediaUrl, (src) => ImageWidget(
+        key: ValueKey('${media.id ?? ''}_$src'),
+        filePath: src,
         onImageEnd: () {
           _onMediaEnd();
         },
@@ -2561,7 +2848,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
           status: 'failed',
           errorMessage: 'creative_load_error',
         ),
-      );
+      ));
     }
 
     if (mediaType.startsWith('video')) {
@@ -2603,6 +2890,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
                   key: _webAppKeyForStableId(stableId),
                   media: iframeUrl,
                   onMediaEnd: _onMediaEnd,
+                  playback: _appPlayback,
+                  onStopThisItem: _stopWebAppItem,
                   onPageReady: () => _readyWebAppStableIds.add(stableId),
                 ),
               ),
@@ -2672,6 +2961,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         key: ValueKey(media.id ?? ''),
         media: mediaUrl,
         onMediaEnd: _onMediaEnd,
+        playback: _appPlayback,
+        onStopThisItem: _stopWebAppItem,
       );
     } else if (isSvgContent(mediaUrl)) {
       return SvgWidget(
@@ -3202,7 +3493,7 @@ class _StickerHtmlWidgetState extends State<StickerHtmlWidget> {
     if ((widget.svgUrl.startsWith('/_next') ||
             widget.svgUrl.startsWith('/static')) &&
         !widget.svgUrl.startsWith('http')) {
-      return (url: 'https://$apiHost${widget.svgUrl}', path: null);
+      return (url: '$apiOrigin${widget.svgUrl}', path: null);
     }
     String path = widget.svgUrl;
     if (widget.svgUrl.startsWith('file://')) {
@@ -3328,7 +3619,7 @@ class _SvgFileWidgetState extends State<SvgFileWidget> {
     if ((widget.svgUrl.startsWith('/_next') ||
             widget.svgUrl.startsWith('/static')) &&
         !widget.svgUrl.startsWith('http')) {
-      return (url: 'https://$apiHost${widget.svgUrl}', path: null);
+      return (url: '$apiOrigin${widget.svgUrl}', path: null);
     }
     String path = widget.svgUrl;
     if (widget.svgUrl.startsWith('file://')) {
@@ -3403,20 +3694,118 @@ class WBViewWidget extends StatefulWidget {
   // which doesn't gate anything itself) don't need it.
   final VoidCallback? onPageReady;
 
+  /// What a web app page is playing as, for its `signage.playbackInfo()`
+  /// (APP_SDK_CONTRACT.md). Changes when the same app plays again.
+  final AppPlayback Function()? playback;
+
+  /// The page asked to end its item (`signage.stopThisItem`).
+  final void Function(int delayMs, bool stopParent)? onStopThisItem;
+
   const WBViewWidget({
     Key? key,
     required this.media,
     required this.onMediaEnd,
     this.onPageReady,
+    this.playback,
+    this.onStopThisItem,
   }) : super(key: key);
 
   @override
   State<WBViewWidget> createState() => _WBViewWidgetState();
 }
 
+/// Counts the page's animation frames; answers "<frames>|<visibility>".
+const _webFrameProbe = "(function(){var w=window;if(!w.__sgxFrames){w.__sgxFrames=1;"
+    "var t=function(){w.__sgxFrames++;w.requestAnimationFrame(t);};"
+    "w.requestAnimationFrame(t);}return w.__sgxFrames+'|'+document.visibilityState;})()";
+const _webStallRestartKey = 'windows_web_stall_restart_at';
+const _webStallRebootKey = 'windows_web_stall_reboot_at';
+
 class _WBViewWidgetState extends State<WBViewWidget> {
   InAppWebViewController? _webViewController;
   double progress = 0;
+
+  // Recovery, ported from the Linux player (Android does the same):
+  // - a page that fails to load is retried (5 s, then backing off to 60 s);
+  // - a loaded page that freezes (stops answering, or stops drawing while
+  //   visible) is reloaded, then the player restarts, then at most one
+  //   reboot every 6 hours (WebStallPolicy). The lines it logs are the ones
+  //   the CMS screen-health alerts read ("content froze").
+  // Both used to be missing: a failed or frozen web app stayed blank or
+  // stuck until the next publish.
+  final WebPageRetry _retry = WebPageRetry();
+  final WebStallPolicy _stall = WebStallPolicy();
+  Timer? _retryTimer;
+  Timer? _stallTimer;
+  bool _failed = false;
+  bool _probing = false;
+  bool _escalating = false;
+  bool _probeWorks = false;
+  String? _targetUrl;
+
+  // The web app SDK host for this page (web app pages only).
+  AppSdkHost? _sdkHost;
+  ({double width, double height})? _zoneSize;
+  bool _visible = true;
+  DateTime? _lastPlayStart;
+
+  bool get _isWebAppPage => webAppInstanceIdOf(_resolveTarget()) != null;
+
+  AppPlayback _currentPlayback() =>
+      widget.playback?.call() ?? AppPlayback(startedAt: _createdAt);
+
+  void _attachSdk(InAppWebViewController controller) {
+    final instanceId = webAppInstanceIdOf(_resolveTarget());
+    if (instanceId == null || _sdkHost != null) return;
+    final host = AppSdkHost(
+      instanceId: instanceId,
+      evaluate: (js) {
+        if (!mounted) return;
+        unawaited(controller.evaluateJavascript(source: js).catchError((_) => null));
+      },
+      playback: _currentPlayback,
+      size: () => _zoneSize,
+      visible: () => _visible,
+      stopThisItem: (delayMs, stopParent) =>
+          widget.onStopThisItem?.call(delayMs, stopParent),
+    );
+    controller.addJavaScriptHandler(
+      handlerName: 'SignageXHost',
+      callback: (args) {
+        AppSdkController.instance.onPageMessage(host, args.isNotEmpty ? args.first : null);
+        return null;
+      },
+    );
+    _sdkHost = host;
+    _lastPlayStart = _currentPlayback().startedAt;
+    AppSdkController.instance.register(host);
+  }
+
+  @override
+  void didUpdateWidget(covariant WBViewWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // The same app plays again without a reload (back to back, or moved
+    // from the off-screen preload into its zone): a new playbackInfo.
+    final startedAt = widget.playback?.call().startedAt;
+    if (_sdkHost != null && startedAt != null && startedAt != _lastPlayStart) {
+      final first = _lastPlayStart == _createdAt || oldWidget.playback == null;
+      _lastPlayStart = startedAt;
+      if (first) {
+        _sdkHost!.sendState({'playbackInfo': AppSdkController.instance.playbackInfo(_sdkHost!)});
+      } else {
+        _sdkHost!.restart();
+      }
+    }
+  }
+
+  String _resolveTarget() {
+    if (widget.media.startsWith('http://') || widget.media.startsWith('https://')) {
+      return widget.media;
+    } else if (widget.media.startsWith('/')) {
+      return '$apiOrigin${widget.media}';
+    }
+    return 'file://${widget.media}';
+  }
   // Timing instrumentation -- neither this widget's own native-control
   // creation time nor the target page's actual load time were logged
   // anywhere before, so a slow/white-screen web app zone gave no way to
@@ -3431,12 +3820,130 @@ class _WBViewWidgetState extends State<WBViewWidget> {
     super.initState();
     _debugLog(
         'WBViewWidget created for ${widget.media} at $_createdAt');
+    _stall.reset(DateTime.now());
+    _retryTimer = Timer.periodic(const Duration(seconds: 5), (_) => _retryFailedPage());
+    _stallTimer = Timer.periodic(const Duration(seconds: 10), (_) => _checkFrozen());
   }
 
   @override
   void dispose() {
+    _retryTimer?.cancel();
+    _stallTimer?.cancel();
+    final host = _sdkHost;
+    if (host != null) AppSdkController.instance.unregister(host);
     _webViewController?.dispose();
     super.dispose();
+  }
+
+  void _report(String message, String type) {
+    try {
+      Provider.of<MqttViewModel>(context, listen: false).reportPlayerLog(message, type);
+    } catch (_) {}
+  }
+
+  Future<void> _retryFailedPage() async {
+    final controller = _webViewController;
+    final url = _targetUrl;
+    if (!mounted || controller == null || url == null || !_failed) return;
+    final now = DateTime.now();
+    if (!_retry.shouldRetry(now)) return;
+    _retry.attempted(now);
+    _debugLog('WBViewWidget retrying a page that failed to load: $url');
+    try {
+      await controller.loadUrl(urlRequest: URLRequest(url: WebUri.uri(Uri.parse(url))));
+    } catch (e) {
+      _debugLog('WBViewWidget retry unavailable: $e');
+    }
+  }
+
+  Future<void> _checkFrozen() async {
+    final controller = _webViewController;
+    // A page that failed to load is the retry's job, not a freeze. A web app
+    // hidden under a kiosk is allowed to stand still.
+    if (!mounted || controller == null || _failed || _probing || _escalating) return;
+    if (KioskCampaignService.instance.showing) {
+      _stall.reset(DateTime.now());
+      return;
+    }
+    _probing = true;
+    try {
+      String? frames;
+      var visible = true;
+      try {
+        final answer = await controller
+            .evaluateJavascript(source: _webFrameProbe)
+            .timeout(const Duration(seconds: 5));
+        final text = answer?.toString() ?? '';
+        if (text.contains('|')) {
+          final parts = text.split('|');
+          frames = parts.first;
+          visible = parts.last != 'hidden';
+        }
+      } catch (_) {
+        // No answer in time: the page is hung.
+      }
+      if (!mounted) return;
+      if (frames != null) _probeWorks = true;
+      // A page the probe never reached (still loading, or a viewer that does
+      // not run scripts) must never look frozen.
+      if (!_probeWorks) return;
+      final wasRecovering = _stall.recovering;
+      final prefs = await SharedPreferences.getInstance();
+      DateTime? readTime(String key) {
+        final v = prefs.getInt(key);
+        return v == null ? null : DateTime.fromMillisecondsSinceEpoch(v);
+      }
+
+      final action = _stall.sample(
+        now: DateTime.now(),
+        frames: frames,
+        visible: visible,
+        lastRestart: readTime(_webStallRestartKey),
+        lastReboot: readTime(_webStallRebootKey),
+      );
+      if (wasRecovering && !_stall.recovering) {
+        _report('Screen content is moving again after an automatic reload', 'info');
+      }
+      await _actOnStall(action, prefs);
+    } finally {
+      _probing = false;
+    }
+  }
+
+  Future<void> _actOnStall(WebStallAction action, SharedPreferences prefs) async {
+    switch (action) {
+      case WebStallAction.none:
+        return;
+      case WebStallAction.reload:
+        _report('Screen content froze; reloading the page automatically', 'warning');
+        final url = _targetUrl;
+        if (url == null) return;
+        try {
+          await _webViewController?.loadUrl(
+              urlRequest: URLRequest(url: WebUri.uri(Uri.parse(url))));
+        } catch (e) {
+          _debugLog('WBViewWidget reload unavailable: $e');
+        }
+        return;
+      case WebStallAction.restartPlayer:
+      case WebStallAction.reboot:
+        _escalating = true;
+        final reboot = action == WebStallAction.reboot;
+        await prefs.setInt(reboot ? _webStallRebootKey : _webStallRestartKey,
+            DateTime.now().millisecondsSinceEpoch);
+        _report(
+            reboot
+                ? 'Screen content froze again after a restart; rebooting the screen'
+                : 'Screen content froze again after a reload; restarting the player',
+            'error');
+        if (!mounted) return;
+        if (reboot) {
+          await Provider.of<MqttViewModel>(context, listen: false).rebootForFrozenContent();
+          return;
+        }
+        // A fresh widget tree: every WebView2 is recreated.
+        Phoenix.rebirth(context);
+    }
   }
 
   @override
@@ -3450,9 +3957,23 @@ class _WBViewWidgetState extends State<WBViewWidget> {
         widget.media.startsWith('https://')) {
       targetUrl = widget.media;
     } else if (widget.media.startsWith('/')) {
-      targetUrl = 'https://$apiHost${widget.media}';
+      targetUrl = '$apiOrigin${widget.media}';
     } else {
       targetUrl = 'file://${widget.media}';
+    }
+    _targetUrl = targetUrl;
+
+    // Off screen while preloading (an Offstage ancestor), on screen in a
+    // zone: the SDK's `visible`, so apps start their timers when they appear.
+    final offstage =
+        context.findAncestorWidgetOfExactType<Offstage>()?.offstage ?? false;
+    if (_visible == offstage) {
+      _visible = !offstage;
+      final host = _sdkHost;
+      if (host != null) {
+        WidgetsBinding.instance.addPostFrameCallback(
+            (_) => host.sendState({'visible': _visible}));
+      }
     }
 
     // #region agent log
@@ -3477,15 +3998,40 @@ class _WBViewWidgetState extends State<WBViewWidget> {
         children: [
           if (progress < 1.0) LinearProgressIndicator(value: progress),
           Expanded(
-            child: InAppWebView(
+            child: LayoutBuilder(builder: (context, constraints) {
+              // The zone size the SDK reports (and `sizechanged` on change).
+              if (constraints.hasBoundedWidth && constraints.hasBoundedHeight) {
+                final size = (width: constraints.maxWidth, height: constraints.maxHeight);
+                if (_zoneSize != size) {
+                  final changed = _zoneSize != null;
+                  _zoneSize = size;
+                  final host = _sdkHost;
+                  if (changed && host != null) {
+                    WidgetsBinding.instance.addPostFrameCallback((_) => host.sendState({
+                          'size': {'width': size.width.round(), 'height': size.height.round()}
+                        }));
+                  }
+                }
+              }
+              return InAppWebView(
               key: ValueKey('wbview_${widget.media}'),
               initialUrlRequest:
                   URLRequest(url: WebUri.uri(Uri.parse(targetUrl))),
               initialSettings: InAppWebViewSettings(
                 javaScriptEnabled: true,
               ),
+              // Web app pages get the SignageXHost bridge for the SDK.
+              initialUserScripts: _isWebAppPage
+                  ? UnmodifiableListView([
+                      UserScript(
+                        source: appSdkHostShim,
+                        injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+                      ),
+                    ])
+                  : null,
               onWebViewCreated: (InAppWebViewController controller) {
                 _webViewController = controller;
+                _attachSdk(controller);
                 _debugLog(
                     'WBViewWidget native control created after ${DateTime.now().difference(_createdAt).inMilliseconds}ms (${widget.media})');
               },
@@ -3502,6 +4048,10 @@ class _WBViewWidgetState extends State<WBViewWidget> {
               onLoadStop: (controller, url) {
                 widget.onPageReady?.call();
                 if (!mounted) return;
+                if (_failed) _report('Web page recovered', 'info');
+                _failed = false;
+                _retry.recovered();
+                if (!_stall.recovering) _stall.reset(DateTime.now());
                 _debugLog(
                     'WBViewWidget page finished loading after ${DateTime.now().difference(_createdAt).inMilliseconds}ms: $url');
                 setState(() {
@@ -3511,12 +4061,19 @@ class _WBViewWidgetState extends State<WBViewWidget> {
               onReceivedError: (controller, request, error) {
                 _debugLog(
                     'WBViewWidget load error after ${DateTime.now().difference(_createdAt).inMilliseconds}ms: ${error.description} (${request.url})');
+                // Only the page itself failing (not one of its images or
+                // scripts) is retried.
+                if (request.isForMainFrame != false && !_failed) {
+                  _failed = true;
+                  _report('Web page connection failed; automatic retry active', 'warning');
+                }
               },
               onReceivedHttpError: (controller, request, errorResponse) {
                 _debugLog(
                     'WBViewWidget HTTP error after ${DateTime.now().difference(_createdAt).inMilliseconds}ms: ${errorResponse.statusCode} (${request.url})');
               },
-            ),
+            );
+            }),
           ),
         ],
       ),

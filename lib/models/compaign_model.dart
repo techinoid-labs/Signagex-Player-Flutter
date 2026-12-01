@@ -168,6 +168,11 @@ class Campaign {
   String? campaignId;
   String? campaignName;
   Resolution? resolution;
+
+  /// The layout's real canvas: the space [zones] are stored in. [resolution]
+  /// is landscape-shaped for every preset layout, portrait ones included.
+  /// See ZoneCanvas.
+  Resolution? canvas;
   CampaignSchedule? campaignSchedule;
   CampaignSettings? campaignSettings;
   List<CampaignZone>? zones;
@@ -182,16 +187,29 @@ class Campaign {
   /// could never match, however the tag was configured in the CMS.
   List<String>? playerTags;
 
+  /// "loop" (normal rotation) or "on_demand": downloaded, but played only
+  /// when the CMS fires play_on_demand (Campaign.play_mode on the backend).
+  String? playMode;
+
+  bool get isOnDemand => (playMode ?? '').toLowerCase() == 'on_demand';
+
+  /// The campaign's own tags (`campaign_tags`), for web apps'
+  /// `signage.playbackInfo().campaign.tags`.
+  List<String>? campaignTags;
+
   Campaign({
     this.playbackType,
     this.campaignId,
     this.campaignName,
     this.resolution,
+    this.canvas,
     this.campaignSchedule,
     this.campaignSettings,
     this.zones,
     this.isPaused,
     this.playerTags,
+    this.playMode,
+    this.campaignTags,
   });
 
   /// Full multi-zone layouts published with `composition_*` campaign id.
@@ -233,6 +251,12 @@ class Campaign {
                   'height': compMap['height'],
                 });
               })(),
+        canvas: Resolution.tryFromJson(json["canvas"]),
+        playMode: json["play_mode"]?.toString(),
+        campaignTags: json["campaign_tags"] is List
+            ? List<String>.from(
+                (json["campaign_tags"] as List).map((x) => x.toString()))
+            : null,
         campaignSchedule: json["campaign_schedule"] == null
             ? null
             : CampaignSchedule.fromJson(json["campaign_schedule"]),
@@ -251,6 +275,9 @@ class Campaign {
         "campaign_id": campaignId,
         "campaign_name": campaignName,
         "resolution": resolution?.toJson(),
+        "canvas": canvas?.toJson(),
+        "play_mode": playMode,
+        "campaign_tags": campaignTags,
         "campaign_schedule": campaignSchedule?.toJson(),
         "campaign_settings": campaignSettings?.toJson(),
         "zones": zones == null
@@ -278,6 +305,13 @@ class Resolution {
         width: _asInt(json["width"]),
         height: _asInt(json["height"]),
       );
+
+  /// null for anything that is not a `{width, height}` map (an absent key
+  /// on payloads from backends that do not send it).
+  static Resolution? tryFromJson(dynamic json) {
+    if (json is! Map) return null;
+    return Resolution.fromJson(Map<String, dynamic>.from(json));
+  }
 
   Map<String, dynamic> toJson() => {
         "width": width,
@@ -450,7 +484,23 @@ class MediaItem {
   String? mediaType;
   String? mediaUrl;
   List<CampaignZone>? zones; // For nested campaigns
+
+  /// For a nested campaign: the space its [zones] are stored in. See ZoneCanvas.
+  Resolution? canvas;
   String? id;
+
+  /// The library content id of an image or video (`item_id`): what content
+  /// proof of play is reported under. Absent for web apps, compositions as a
+  /// whole, text and ads.
+  String? itemId;
+
+  /// An ad space's weekly rules (`ad_slot.schedule.rules`), which carry its
+  /// hourly play cap. See AdFrequencyPolicy.
+  List<Map>? adScheduleRules;
+
+  /// A composition element bound to a data feed (properties.dataFeed): its
+  /// value cycles through the feed's rows on screen (see FeedBound).
+  Map<String, dynamic>? dataFeed;
 
   MediaItem({
     this.settings,
@@ -458,8 +508,32 @@ class MediaItem {
     this.mediaType,
     this.mediaUrl,
     this.zones,
+    this.canvas,
     this.id,
+    this.itemId,
+    this.adScheduleRules,
+    this.dataFeed,
   });
+
+  /// A copy with other zones (or schedule), keeping every other field.
+  /// Rebuilding with the constructor dropped the newer fields (canvas,
+  /// item_id, ad rules, data feed) wherever compositions were merged in.
+  MediaItem copyWith({
+    List<CampaignZone>? zones,
+    Schedule? schedule,
+  }) =>
+      MediaItem(
+        settings: settings,
+        schedule: schedule ?? this.schedule,
+        mediaType: mediaType,
+        mediaUrl: mediaUrl,
+        zones: zones ?? this.zones,
+        canvas: canvas,
+        id: id,
+        itemId: itemId,
+        adScheduleRules: adScheduleRules,
+        dataFeed: dataFeed,
+      );
 
   /// Reads SignageX layout blob from media root or `settings.composition`.
   static Map<String, dynamic>? compositionMapFromJson(
@@ -1062,6 +1136,9 @@ class MediaItem {
       mediaUrl: mediaUrl,
       settings: settings,
       schedule: Schedule(alwaysPlay: true),
+      dataFeed: propMap['dataFeed'] is Map
+          ? Map<String, dynamic>.from(propMap['dataFeed'] as Map)
+          : null,
     );
   }
 
@@ -1437,8 +1514,22 @@ class MediaItem {
       mediaType: mediaType,
       mediaUrl: mediaUrl,
       zones: parseNestedZones(json),
+      canvas: Resolution.tryFromJson(json['canvas']),
       id: json['id']?.toString(),
+      itemId: (json['item_id']?.toString().trim().isNotEmpty ?? false)
+          ? json['item_id'].toString().trim()
+          : null,
+      adScheduleRules: _adScheduleRules(json),
     );
+  }
+
+  static List<Map>? _adScheduleRules(Map<String, dynamic> json) {
+    final slot = json['ad_slot'];
+    final schedule = slot is Map ? slot['schedule'] : null;
+    final rules = schedule is Map ? schedule['rules'] : null;
+    if (rules is! List) return null;
+    final list = rules.whereType<Map>().toList();
+    return list.isEmpty ? null : list;
   }
 
   Map<String, dynamic> toJson() => {
@@ -1449,7 +1540,9 @@ class MediaItem {
         "zones": zones == null
             ? null
             : List<dynamic>.from(zones!.map((x) => x.toJson())),
+        "canvas": canvas?.toJson(),
         "id": id,
+        "item_id": itemId,
       };
 }
 
@@ -2096,13 +2189,9 @@ MediaItem _mergeCompositionInMediaItem(
     final chosen =
         MediaItem._pickCompositionZones(result.zones, linked?.zones);
     if (chosen != null && chosen.isNotEmpty) {
-      result = MediaItem(
-        id: result.id,
-        settings: result.settings,
-        schedule: result.schedule ?? Schedule(alwaysPlay: true),
-        mediaType: result.mediaType,
-        mediaUrl: result.mediaUrl,
+      result = result.copyWith(
         zones: chosen,
+        schedule: result.schedule ?? Schedule(alwaysPlay: true),
       );
     }
     if (linkedId != null) {
@@ -2160,14 +2249,7 @@ MediaItem _mergeCompositionInMediaItem(
       depth: depth + 1,
     );
     if (mergedNested != nested) {
-      result = MediaItem(
-        id: result.id,
-        settings: result.settings,
-        schedule: result.schedule,
-        mediaType: result.mediaType,
-        mediaUrl: result.mediaUrl,
-        zones: mergedNested,
-      );
+      result = result.copyWith(zones: mergedNested);
     }
   }
   return result;
@@ -2238,6 +2320,12 @@ List<Campaign> _mergeCompositionPlaceholders(List<Campaign> campaigns) {
       campaignId: campaign.campaignId,
       campaignName: campaign.campaignName,
       resolution: campaign.resolution,
+      // Both used to be dropped here, so any campaign holding a composition
+      // lost its layout canvas and the device tags its rules compare with.
+      canvas: campaign.canvas,
+      playerTags: campaign.playerTags,
+      playMode: campaign.playMode,
+      campaignTags: campaign.campaignTags,
       campaignSchedule: campaign.campaignSchedule,
       campaignSettings: campaign.campaignSettings,
       zones: updatedZones,
@@ -2257,6 +2345,11 @@ CampaignResponse normalizeCampaignResponse(
   // Extract compositions for linking (but don't add them as top-level campaigns)
   final extracted = <Campaign>[];
   _collectCompositionCampaignsFromJson(data, extracted);
+  // Only these, listed by the backend on their own, may be added to the
+  // rotation below. A composition found INSIDE a campaign zone or a playlist
+  // is part of that item and must only play there: it used to be added to
+  // the rotation as well, so it also played full screen between campaigns.
+  final declared = <Campaign>[];
 
   for (final key in [
     'compositions',
@@ -2269,7 +2362,9 @@ CampaignResponse normalizeCampaignResponse(
     if (list is List) {
       for (final item in list) {
         if (item is Map<String, dynamic> && _isCompositionCampaignMap(item)) {
-          extracted.add(Campaign.fromJson(item));
+          final declaredComposition = Campaign.fromJson(item);
+          extracted.add(declaredComposition);
+          declared.add(declaredComposition);
         }
       }
     }
@@ -2302,7 +2397,7 @@ CampaignResponse normalizeCampaignResponse(
   // the composition registry — add it to rotation if not already represented.
   final withStandalones = _appendMissingStandaloneCompositions(
     hydrated,
-    dedupedCompositions,
+    _dedupeCampaignsById(declared),
   );
 
   // Inject composition zones into composition media items
@@ -2375,13 +2470,9 @@ MediaItem resolveCompositionMediaItem(
       MediaItem._pickCompositionZones(media.zones, linked?.zones);
   if (zones == null || zones.isEmpty) return media;
 
-  return MediaItem(
-    id: media.id,
-    settings: media.settings,
-    schedule: media.schedule ?? Schedule(alwaysPlay: true),
-    mediaType: media.mediaType,
-    mediaUrl: media.mediaUrl,
+  return media.copyWith(
     zones: zones,
+    schedule: media.schedule ?? Schedule(alwaysPlay: true),
   );
 }
 

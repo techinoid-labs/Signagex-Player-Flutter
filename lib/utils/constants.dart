@@ -14,12 +14,22 @@ const String apiHost =
 // ('api.signagex.ai', 443, the actual broker the app connects to) as
 // top-level consts in that file, so any file importing both unprefixed
 // would get a genuine name collision the moment it tried to use either name.
-const String baseurl = "https://$apiHost/v1/";
+/// Local testing only: `--dart-define=API_ORIGIN=http://localhost:3001`
+/// points the player at a local backend, `FRONTEND_ORIGIN` at a local CMS.
+/// Release builds never set them, so they keep the hosts above.
+const String _apiOriginOverride = String.fromEnvironment('API_ORIGIN');
+const String apiOrigin =
+    _apiOriginOverride != '' ? _apiOriginOverride : 'https://$apiHost';
+const String _frontendOriginOverride = String.fromEnvironment('FRONTEND_ORIGIN');
+
+const String baseurl = "$apiOrigin/v1/";
 /// Where the CMS web app runs. Kiosk campaigns open its /kiosk-play page
 /// when a publish message carries no usable `player_url` of its own.
-const String kioskFrontendBase = isStagingEnvironment
-    ? "https://stage.signagexai.com"
-    : "https://app.signagex.ai";
+const String kioskFrontendBase = _frontendOriginOverride != ''
+    ? _frontendOriginOverride
+    : isStagingEnvironment
+        ? "https://stage.signagexai.com"
+        : "https://app.signagex.ai";
 const String adCampaignProofOfPlayPath = "player/ad-campaign-proof-of-play";
 const String port = "3002/";
 bool isIos = Platform.isIOS;
