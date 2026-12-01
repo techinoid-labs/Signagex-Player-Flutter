@@ -121,6 +121,46 @@ jobs:
         shell: bash
         run: echo "id=v${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
+      # The video plugin (media_kit_libs_windows_video) downloads two prebuilt
+      # archives from GitHub releases while CMake configures: libmpv and ANGLE.
+      # It tries once, with no retry, so one dropped or cut-short download fails
+      # the whole build with "Integrity check failed, please try to re-build
+      # project again." (run 46627805621). Fetch them here first, with retries
+      # and the same MD5 checks the plugin uses. The plugin then finds them in
+      # place and skips its own download; the staging build reuses the folder.
+      # Names, URLs and MD5s are copied from the plugin's windows/CMakeLists.txt
+      # (1.0.11). If a plugin update changes them, the plugin just downloads its
+      # own files as before.
+      - name: Pre-fetch video plugin archives (libmpv, ANGLE)
+        shell: pwsh
+        run: |
+          $dir = "build\windows\x64"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $files = @(
+            @{ Name = 'mpv-dev-x86_64-20230924-git-652a1dd.7z'
+               Url  = 'https://github.com/media-kit/libmpv-win32-video-build/releases/download/2023-09-24/mpv-dev-x86_64-20230924-git-652a1dd.7z'
+               Md5  = 'a832ef24b3a6ff97cd2560b5b9d04cd8' },
+            @{ Name = 'ANGLE.7z'
+               Url  = 'https://github.com/alexmercerind/flutter-windows-ANGLE-OpenGL-ES/releases/download/v1.0.1/ANGLE.7z'
+               Md5  = 'e866f13e8d552348058afaafe869b1ed' }
+          )
+          foreach ($f in $files) {
+            $out = Join-Path $dir $f.Name
+            for ($try = 1; $try -le 5; $try++) {
+              try {
+                Invoke-WebRequest -Uri $f.Url -OutFile $out -UseBasicParsing
+                $md5 = (Get-FileHash $out -Algorithm MD5).Hash.ToLower()
+                if ($md5 -eq $f.Md5) { Write-Host "$($f.Name): OK (try $try)"; break }
+                Write-Warning "$($f.Name): checksum $md5, expected $($f.Md5) (try $try)"
+              } catch {
+                Write-Warning "$($f.Name): download failed (try $try): $_"
+              }
+              Remove-Item $out -ErrorAction SilentlyContinue
+              if ($try -eq 5) { throw "$($f.Name): no good copy after 5 tries" }
+              Start-Sleep -Seconds (10 * $try)
+            }
+          }
+
       - name: Build production
         run: flutter build windows --release --dart-define=APP_BUILD_ID=${{ steps.build_id.outputs.id }}
 
