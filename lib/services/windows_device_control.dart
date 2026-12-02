@@ -100,15 +100,40 @@ class RealWindowsDeviceControl implements WindowsDeviceControl {
   Future<void> restartApp() async {
     // Under the watchdog (the normal install), a non-zero exit is restarted
     // by it within seconds. Launched directly, nothing would restart us, so
-    // start a fresh copy first.
+    // a fresh copy is started once this one has gone.
     final supervised = _watchdogRunning();
     await debug.debugLog('WindowsDevice',
         'restarting the player app (${supervised ? 'watchdog' : 'self'})');
     if (!supervised) {
-      await Process.start(Platform.resolvedExecutable, const [],
-          mode: ProcessStartMode.detached);
+      // Normal mode, not detached: the helper outlives us either way (a
+      // Windows child is not ended with its parent), and in the live run a
+      // detached child of the player never ran at all.
+      await Process.start('powershell',
+          selfRelaunchArguments(pid, Platform.resolvedExecutable));
     }
     exit(supervised ? 75 : 0);
+  }
+
+  /// A hidden PowerShell that waits for process [pid] to end, then starts
+  /// [exe] again.
+  ///
+  /// Starting the new copy straight away (as before) never worked: the
+  /// runner allows one player at a time (a named mutex), so the new copy
+  /// found this one still running and quit, then this one exited and the
+  /// screen was left with no player at all. Found in the live run on a PC
+  /// (Remote View "Restart player" with no watchdog running).
+  static List<String> selfRelaunchArguments(int pid, String exe) {
+    final dir = File(exe).parent.path;
+    return [
+      '-NoProfile',
+      '-NonInteractive',
+      '-WindowStyle',
+      'Hidden',
+      '-Command',
+      'Wait-Process -Id $pid -Timeout 60 -ErrorAction SilentlyContinue; '
+          'Start-Process -FilePath ${_psQuote(exe)} '
+          '-WorkingDirectory ${_psQuote(dir)}',
+    ];
   }
 
   bool _watchdogRunning() {

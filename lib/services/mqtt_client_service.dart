@@ -69,6 +69,25 @@ const retainedOneShotActions = <String>{
   'click',
 };
 
+/// The screen's `{code}/#` subscription.
+///
+/// QoS 1 (at least once), the contract for every player topic: a command
+/// sent while the link hiccups is redelivered instead of lost.
+///
+/// Retain As Published OFF: the retain flag then means what the one-shot
+/// guard above needs, "a stored copy replayed because we (re)subscribed".
+/// mqtt5_client turns it ON by default, so the broker forwarded LIVE
+/// commands the backend publishes with retain=1 still flagged retained, and
+/// the guard dropped them. Found in the live run on a PC: Reports >
+/// Request screenshot (`capture_proof_screenshot`, published retained) was
+/// ignored as "a retained one-shot command" every time.
+MqttSubscription playerTopicSubscription(String wildcardTopic) =>
+    MqttSubscription(
+        MqttSubscriptionTopic(wildcardTopic),
+        MqttSubscriptionOption()
+          ..maximumQos = MqttQos.atLeastOnce
+          ..retainAsPublished = false);
+
 bool isRetainedOneShot(String payload) {
   try {
     final decoded = jsonDecode(payload);
@@ -500,10 +519,9 @@ class MqttClientService {
     // this player was silently never receiving those at all.
     final wildcardTopic = '$topic/#';
     print('MQTT_LOGS:: Subscribing to the topic: $wildcardTopic');
-    // QoS 1 (at least once), the contract for every player topic: a command
-    // sent while the link hiccups is redelivered instead of lost. Repeats
+    // QoS 1, Retain As Published off: see [playerTopicSubscription]. Repeats
     // are harmless (identical content re-sends are skipped).
-    _client.subscribe(wildcardTopic, MqttQos.atLeastOnce);
+    _client.subscribeWithSubscription(playerTopicSubscription(wildcardTopic));
     _debugLog('subscribe($wildcardTopic)');
 
     // NOTE: _client.updates is listened to exactly once, guarded by

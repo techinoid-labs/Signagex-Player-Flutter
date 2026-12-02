@@ -218,6 +218,10 @@ class WindowsConfiguration extends ChangeNotifier {
       revision = 0;
     }
     _publishGlobals();
+    // Runs alongside the rest (a WMI query can take seconds): the audio
+    // re-apply and the first schedule tick must not wait for it. Awaited at
+    // the end so the capabilities read after start() are already right.
+    final probe = _probeBacklight();
     try {
       final logo = File('${(await _dir()).path}\\custom-logo');
       if (values['logo'] is Map && await logo.exists()) _logoPath = logo.path;
@@ -234,6 +238,7 @@ class WindowsConfiguration extends ChangeNotifier {
     if (schedule is Map) unawaited(_prepareOffHoursMedia(schedule));
     _timer = Timer.periodic(const Duration(seconds: 30), (_) => unawaited(tick()));
     await tick();
+    await probe;
   }
 
   void _publishGlobals() {
@@ -529,6 +534,21 @@ class WindowsConfiguration extends ChangeNotifier {
           : "; software dimming can't be changed on the device, so there is nothing to restore";
     }
     return (status: 'applied', message: '$how$note');
+  }
+
+  /// `capabilities.brightness_kind` is announced before any brightness is
+  /// set, so find out at start whether this display has a WMI backlight.
+  /// Before, a laptop or all-in-one panel reported 'software' until the CMS
+  /// first sent a brightness. Only the announced kind changes: the first
+  /// set still decides how brightness is applied, exactly as before.
+  Future<void> _probeBacklight() async {
+    if (_backlightAvailable != null) return;
+    try {
+      final level = await device.readBacklight();
+      if (level != null && _backlightAvailable == null) {
+        brightnessKind = 'backlight';
+      }
+    } catch (_) {}
   }
 
   Future<void> _setBrightness(int percent) async {

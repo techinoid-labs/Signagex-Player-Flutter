@@ -552,6 +552,35 @@ void main() {
       expect(device.backlight, 30);
     });
 
+    test(
+        'capabilities announce a backlight panel before any brightness is '
+        'set (live run: a laptop panel was announced as software)', () async {
+      device.backlight = 3; // WmiMonitorBrightness answers: built-in panel.
+      final panel = make();
+      await panel.start();
+      panel.close();
+      expect(panel.capabilities['brightness_kind'], 'backlight');
+      expect(panel.softwareBrightness, isNull);
+
+      device.backlight = null; // HDMI/DP monitor: no WMI provider.
+      final monitor = make();
+      await monitor.start();
+      monitor.close();
+      expect(monitor.capabilities['brightness_kind'], 'software');
+
+      // The first set still decides: a panel that refuses falls back to
+      // software dimming as before.
+      device.backlight = 50;
+      device.backlightResult = null;
+      final refusing = make();
+      await refusing.start();
+      await refusing.apply(fullForm()
+        ..['brightness'] = {'mode': 'manual', 'value': 40, 'timeout': 0});
+      refusing.close();
+      expect(refusing.brightnessKind, 'software');
+      expect(refusing.softwareBrightness, 40);
+    });
+
     test('scheduled brightness follows the clock', () async {
       final config = make();
       await config.apply(fullForm()

@@ -103,6 +103,43 @@ enum MqttState {
   playerStopped,
 }
 
+/// What a `paired: true` answer from `player/connection` does.
+///
+/// - Stopped (PLAYER_STOP_REASON_CONTRACT): "there is no separate resume
+///   message... the poll is the entire mechanism", so the screen resumes
+///   from the campaign/playlist it kept, and reporting starts.
+/// - First pairing handshake: drops to noContent and reporting starts.
+/// - Already showing or downloading content: the screen is left alone (a
+///   redundant confirmation must not blank it), but reporting still starts
+///   when it is not running. After an app restart the retained campaign
+///   usually arrives before this answer, and the heartbeat (the 30-second
+///   `online` beat, player_details, resource usage) then never started:
+///   a playing screen sent nothing until the next restart.
+@visibleForTesting
+({bool startReporting, MqttState state}) pairedConfirmationPlan(
+  MqttState current, {
+  required bool reporting,
+  required bool hasCampaign,
+  required bool hasPlaylist,
+}) {
+  if (current == MqttState.playerStopped) {
+    return (
+      startReporting: true,
+      state: hasCampaign
+          ? MqttState.campaignScreen
+          : hasPlaylist
+              ? MqttState.playlistScreen
+              : MqttState.noContent,
+    );
+  }
+  if (current != MqttState.campaignScreen &&
+      current != MqttState.playlistScreen &&
+      current != MqttState.downloading) {
+    return (startReporting: true, state: MqttState.noContent);
+  }
+  return (startReporting: !reporting, state: current);
+}
+
 class MqttViewModel extends ChangeNotifier {
   final MqttClientService _mqttClientService;
   final DeviceSettingsViewModel deviceSettings = DeviceSettingsViewModel();
@@ -3186,32 +3223,12 @@ EOF
         await prefs.setBool('storeState', true);
         storeState = true;
 
-        if (_state == MqttState.playerStopped) {
-          // PLAYER_STOP_REASON_CONTRACT: "there is no separate resume
-          // message... the poll is the entire mechanism" -- nothing
-          // re-sends the campaign on restore, so falling through to the
-          // generic noContent branch below would leave the screen stuck
-          // there forever (nothing else would ever move it back to
-          // campaignScreen). _campaignModel/_playListModel were never
-          // touched while stopped, so they're exactly what has to bring
-          // the screen back -- resume instantly from that instead.
-          _startPeriodicReporting();
-          if (_campaignModel != null) {
-            _state = MqttState.campaignScreen;
-          } else if (_playListModel != null) {
-            _state = MqttState.playlistScreen;
-          } else {
-            _state = MqttState.noContent;
-          }
-        } else if (_state != MqttState.campaignScreen &&
-            _state != MqttState.playlistScreen &&
-            _state != MqttState.downloading) {
-          // Only the initial pairing handshake should drop to noContent --
-          // once already showing real content, a redundant pairing
-          // confirmation shouldn't blank the screen out from under it.
-          _startPeriodicReporting();
-          _state = MqttState.noContent;
-        }
+        final plan = pairedConfirmationPlan(_state,
+            reporting: _heartbeatTimer != null,
+            hasCampaign: _campaignModel != null,
+            hasPlaylist: _playListModel != null);
+        if (plan.startReporting) _startPeriodicReporting();
+        _state = plan.state;
       } else {
         _state = MqttState.failure;
       }

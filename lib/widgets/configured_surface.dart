@@ -35,12 +35,28 @@ class ConfiguredScheduleGate extends StatelessWidget {
 /// What shows outside working hours: a message with the logo and the next
 /// opening time, a picture or video, or black (also under "display off",
 /// for displays that ignore the power-off request).
+///
+/// It listens to the configuration itself. The gate above builds it as a
+/// `const` widget, which Flutter never rebuilds on its own, so without this
+/// the closed screen kept what it first showed: black while off-hours
+/// content was still downloading, and the old mode or message after a new
+/// save made while the screen was already closed.
 class OffHoursView extends StatelessWidget {
-  const OffHoursView({super.key});
+  const OffHoursView({super.key, this.config});
+
+  /// Tests pass their own; the app uses [WindowsConfiguration.instance].
+  final WindowsConfiguration? config;
 
   @override
   Widget build(BuildContext context) {
-    final config = WindowsConfiguration.instance;
+    final config = this.config ?? WindowsConfiguration.instance;
+    return AnimatedBuilder(
+      animation: config,
+      builder: (context, _) => _closedScreen(config),
+    );
+  }
+
+  Widget _closedScreen(WindowsConfiguration config) {
     final hours = config.hours;
     switch (hours.mode) {
       case 'message':

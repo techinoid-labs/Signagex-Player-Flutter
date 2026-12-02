@@ -10,6 +10,8 @@ import 'package:digital_signage/views/campaign_view.dart'
     show normalizeTransitionName;
 import 'package:digital_signage/widgets/configured_surface.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mqtt5_client/mqtt5_client.dart'
+    show MqttQos, MqttRetainHandling;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -119,6 +121,18 @@ void main() {
       expect(isRetainedOneShot('{"action":"create_interactivity"}'), isFalse);
       expect(isRetainedOneShot('{"action":"action_delete"}'), isFalse);
       expect(isRetainedOneShot(''), isFalse);
+    });
+
+    test(
+        'the screen subscription asks for the spec retain flag, so a live '
+        'command published retained is not mistaken for a replay', () {
+      final sub = playerTopicSubscription('ec9d3e/#');
+      expect(sub.topic.rawTopic, 'ec9d3e/#');
+      expect(sub.option!.maximumQos, MqttQos.atLeastOnce);
+      expect(sub.option!.retainAsPublished, isFalse);
+      // Retained copies are still sent on subscribe (that is what the
+      // one-shot guard is for, and what restores the campaign).
+      expect(sub.option!.retainHandling, MqttRetainHandling.sendRetained);
     });
   });
 
