@@ -5,6 +5,12 @@ on:
   push:
     branches: [windows]
 
+# Least privilege: checkout and this run's own artifacts (upload/download
+# within the run use the runtime token, not GITHUB_TOKEN scopes). Publishing
+# uses RELEASE_KEY, never the GitHub token.
+permissions:
+  contents: read
+
 jobs:
   # W25: promotion (the actual publish to player-releases, which devices
   # poll and auto-update from) must be gated on the same checks CI runs --

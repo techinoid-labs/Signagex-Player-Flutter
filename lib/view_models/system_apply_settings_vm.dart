@@ -60,18 +60,66 @@ class DeviceSettingsViewModel with ChangeNotifier {
   }
 
   Future<void> rebootDeviceForWindows() async {
-    try {
-      mqttClientService.publish(globleTopic, "success");
-      final result = await Process.run(
-          'powershell', ['-Command', 'Restart-Computer -Force']);
+    mqttClientService.publish(globleTopic, "success");
+    await tryRebootWindows();
+  }
 
+  /// Restarts Windows. False when Windows refused (no shutdown privilege,
+  /// policy), so the caller can restart the player app instead.
+  Future<bool> tryRebootWindows() async {
+    try {
+      final result = await Process.run(
+          'powershell', ['-NoProfile', '-Command', 'Restart-Computer -Force']);
       if (result.exitCode != 0) {
-        print('Error: ${result.stderr}');
-      } else {
-        print('Device is rebooting...');
+        _debugLog('Restart-Computer failed: ${result.stderr}');
+        return false;
       }
+      _debugLog('Restart-Computer accepted: device is rebooting');
+      return true;
     } catch (e) {
-      print('An error occurred: $e');
+      _debugLog('Restart-Computer failed: $e');
+      return false;
+    }
+  }
+
+  /// Backlight brightness through WMI. Only built-in (ACPI) panels have the
+  /// WmiMonitorBrightnessMethods provider; an HDMI/DisplayPort monitor has
+  /// none. Returns null when this display has no such provider, false when
+  /// the call failed, true when the level was set.
+  Future<bool?> setBacklightForWindows(int percent) async {
+    final level = percent.clamp(0, 100);
+    try {
+      final result = await Process.run('powershell', [
+        '-NoProfile',
+        '-Command',
+        "\$m = Get-WmiObject -Namespace root/wmi -Class WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue; "
+            "if (-not \$m) { exit 3 }; "
+            "\$m | ForEach-Object { \$_.WmiSetBrightness(1, $level) | Out-Null }; exit 0"
+      ]).timeout(const Duration(seconds: 20));
+      if (result.exitCode == 3) return null;
+      if (result.exitCode != 0) {
+        _debugLog('setBacklightForWindows($level) failed: ${result.stderr}');
+        return false;
+      }
+      return true;
+    } catch (e) {
+      _debugLog('setBacklightForWindows($level) failed: $e');
+      return false;
+    }
+  }
+
+  /// The built-in panel's current backlight level, or null without one.
+  Future<int?> readBacklightForWindows() async {
+    try {
+      final result = await Process.run('powershell', [
+        '-NoProfile',
+        '-Command',
+        "(Get-WmiObject -Namespace root/wmi -Class WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBrightness"
+      ]).timeout(const Duration(seconds: 20));
+      if (result.exitCode != 0) return null;
+      return int.tryParse(result.stdout.toString().trim());
+    } catch (_) {
+      return null;
     }
   }
 
@@ -359,6 +407,11 @@ public class SignageXAudio {
   public static void SetMute(bool mute) {
     Endpoint().SetMute(mute, Guid.Empty);
   }
+  public static int GetVolume() {
+    float level;
+    Endpoint().GetMasterVolumeLevelScalar(out level);
+    return (int)Math.Round(level * 100);
+  }
 }
 ''';
 
@@ -400,6 +453,22 @@ public class SignageXAudio {
     _debugLog(
         'setWindowsMute($mute): exitCode=${result.exitCode}, stdout=${result.stdout}, stderr=${result.stderr}');
     return result.exitCode == 0;
+  }
+
+  /// The default output's volume 0-100, or null when it cannot be read.
+  Future<int?> readVolumeForWindows() async {
+    try {
+      const script = "\$def = @'\n$_audioComShim\n'@\n"
+          "Add-Type -TypeDefinition \$def -Language CSharp -ErrorAction Stop\n"
+          "[SignageXAudio]::GetVolume()";
+      final result = await Process.run('powershell', ['-Command', script])
+          .timeout(const Duration(seconds: 30));
+      if (result.exitCode != 0) return null;
+      return int.tryParse(result.stdout.toString().trim());
+    } catch (e) {
+      _debugLog('readVolumeForWindows failed: $e');
+      return null;
+    }
   }
 
   Future<bool> changeVolumeForWindows(int volume) async {

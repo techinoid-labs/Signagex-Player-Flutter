@@ -31,6 +31,8 @@ import 'package:digital_signage/utils/zone_canvas.dart';
 import 'package:digital_signage/utils/ad_frequency.dart';
 import 'package:digital_signage/utils/web_page_retry.dart';
 import 'package:digital_signage/utils/web_stall_policy.dart';
+import 'package:digital_signage/utils/globle_variable.dart' show disableConfiguredTransitions;
+import 'package:digital_signage/utils/playback_defaults.dart';
 import 'package:flutter_phoenix/flutter_phoenix.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -179,6 +181,8 @@ Widget _stickerRasterImage(Uint8List bytes, {Key? key}) {
 /// jarring than none at all, and new CMS options should be added here
 /// deliberately.
 String normalizeTransitionName(String? raw) {
+  // Player Configuration -> "Disable transitions".
+  if (disableConfiguredTransitions.value) return 'none';
   final key = (raw ?? '')
       .trim()
       .toLowerCase()
@@ -1659,7 +1663,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         !(type.startsWith('image') || type.startsWith('video'))) {
       return;
     }
-    final expected = seconds > 0 ? seconds : 15;
+    final expected = seconds > 0 ? seconds : kDefaultItemSeconds;
     _contentPlay = _ContentPlay(media, DateTime.now(), expected);
     if (widget.mediaItems.length <= 1) {
       // One item: it stays on screen, so a play is counted each time its
@@ -1798,7 +1802,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
 
   int _effectiveMediaDurationSeconds(MediaItem media) {
     final duration = media.settings?.duration ?? 0;
-    return duration > 0 ? duration : 15;
+    return duration > 0 ? duration : kDefaultItemSeconds;
   }
 
   // A video's real length (27s, say) rarely matches the CMS-configured
@@ -1823,9 +1827,9 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
 
   void _startMediaLoop(String duration, MediaItem sourceMedia) {
     print("Starting media loop for duration: $duration");
-    int durationSeconds = int.tryParse(duration) ?? 15;
+    int durationSeconds = int.tryParse(duration) ?? kDefaultItemSeconds;
     if (durationSeconds <= 0) {
-      durationSeconds = 15;
+      durationSeconds = kDefaultItemSeconds;
     }
 
     _timer?.cancel();
@@ -3173,6 +3177,7 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
       // racing a separate CMS-duration timer that rarely matches the
       // video's real length (see _isVideoMedia in the parent).
       await _player.setPlaylistMode(PlaylistMode.none);
+      await applyConfiguredDecoder(_player);
       await _player.open(Media(resolvedPath), play: false);
       await _player.setVolume(widget.volume.clamp(0.0, 1.0) * 100);
       await _player.play();

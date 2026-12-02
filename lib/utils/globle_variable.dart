@@ -16,3 +16,10 @@ final GlobalKey boundaryKey = GlobalKey();
 final ValueNotifier<int> screenRotationDegrees = ValueNotifier<int>(0);
 final ValueNotifier<bool> touchFeedbackEnabled = ValueNotifier<bool>(false);
 final ValueNotifier<bool> hideNoCampaignMessages = ValueNotifier<bool>(false);
+// Player Configuration -> "Disable transitions": items change with no
+// animation. Read by the transition switches in campaign_view.dart.
+final ValueNotifier<bool> disableConfiguredTransitions = ValueNotifier<bool>(false);
+
+// Player Configuration -> "Safe mode for video playback": software decoding
+// (libmpv hwdec=no) from the next video.
+final ValueNotifier<bool> safeVideoMode = ValueNotifier<bool>(false);

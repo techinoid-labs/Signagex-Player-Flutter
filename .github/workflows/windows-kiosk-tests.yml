@@ -3,6 +3,10 @@ on:
   push:
   pull_request:
 
+# Least privilege: the jobs only check out, compile and run tests.
+permissions:
+  contents: read
+
 jobs:
   native-watchdog:
     runs-on: windows-latest

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'package:digital_signage/widgets/center_image_widget.dart';
 import 'package:digital_signage/widgets/text_widget.dart';
+import 'package:digital_signage/widgets/configured_surface.dart';
 
 class ConnectingView extends StatefulWidget {
   const ConnectingView({super.key});
@@ -19,6 +20,9 @@ class _ConnectingViewState extends State<ConnectingView> {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
+            // A custom logo (Configuration -> Customization) on start-up.
+            ConfiguredPlayerLogo(
+                width: 320, height: 96, fallback: SizedBox.shrink()),
             CustomImageWidget(
               imagePath: 'assets/images/Wifi.png',
             ),

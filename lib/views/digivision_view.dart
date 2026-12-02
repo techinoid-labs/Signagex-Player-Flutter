@@ -1,3 +1,4 @@
+import 'package:digital_signage/widgets/configured_surface.dart';
 import 'package:flutter/material.dart';
 
 import 'package:provider/provider.dart';
@@ -41,12 +42,16 @@ class _DigivisionViewState extends State<DigivisionView> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        Image.asset(
-                          "assets/images/Logo.png",
-                          height: 200,
+                        ConfiguredPlayerLogo(
                           width: 200,
-                          color: Colors.white,
-                          fit: BoxFit.contain,
+                          height: 200,
+                          fallback: Image.asset(
+                            "assets/images/Logo.png",
+                            height: 200,
+                            width: 200,
+                            color: Colors.white,
+                            fit: BoxFit.contain,
+                          ),
                         ),
                       ],
                     ),

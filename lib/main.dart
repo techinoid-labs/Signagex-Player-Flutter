@@ -26,6 +26,7 @@ import 'package:digital_signage/utils/debug_log.dart' as debug;
 import 'package:digital_signage/utils/globle_variable.dart';
 import 'package:digital_signage/widgets/touch_feedback_overlay.dart';
 import 'package:digital_signage/widgets/update_banner.dart';
+import 'package:digital_signage/widgets/configured_surface.dart';
 
 class MyHttpOverrides extends HttpOverrides {
   @override
@@ -116,6 +117,9 @@ Future<void> main() async {
                   ),
                   const _WebViewPrewarmer(),
                   const UpdateBanner(),
+                  // Player Configuration brightness on displays with no
+                  // backlight control: dims the whole picture.
+                  const Positioned.fill(child: SoftwareDimmer()),
                 ],
               ),
             ),

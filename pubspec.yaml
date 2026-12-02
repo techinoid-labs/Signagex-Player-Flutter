@@ -44,6 +44,9 @@ dependencies:
   # Content-addressed media cache filenames (W02/W09) -- stdlib-grade,
   # pure-Dart, no native code.
   crypto: ^3.0.3
+  # Remote View v2 (backend docs/remote-view-v2.md): RSA-2048 device identity,
+  # RSA-OAEP key unwrap, RSA-SHA256 signatures and AES-256-GCM -- pure Dart.
+  pointycastle: ^3.9.1
   shared_preferences: ^2.0.5
   permission_handler:
   connectivity_plus: ^6.0.5

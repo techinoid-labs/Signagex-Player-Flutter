@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../utils/constants.dart' show baseurl;
 import '../utils/debug_log.dart' as debug;
+import 'pop_signing.dart';
 
 /// Content proof of play: what feeds the CMS content reports.
 ///
@@ -30,11 +31,17 @@ class ContentProofOfPlay {
     Future<Directory> Function()? storageDir,
     Future<http.Response> Function(Uri url, String body)? post,
     DateTime Function()? clock,
+    this.popKey,
   })  : _storageDir = storageDir ?? getApplicationSupportDirectory,
         _post = post ?? _defaultPost,
         _clock = clock ?? DateTime.now;
 
-  static final ContentProofOfPlay instance = ContentProofOfPlay();
+  static final ContentProofOfPlay instance =
+      ContentProofOfPlay(popKey: PopKey.instance);
+
+  /// Signs batches (proof of play v2) once the screen has a key; without
+  /// one, batches go unsigned (v1).
+  final PopKey? popKey;
 
   static const _fileName = 'content_proof_of_play_queue.json';
   static const maxBatch = 200;
@@ -146,10 +153,23 @@ class ContentProofOfPlay {
       for (final e in batch) {
         e['_inFlight'] = true;
       }
-      final body = jsonEncode({
-        'player_code': code,
-        'contents': batch.map(_wireEntry).toList(),
-      });
+      final contents = batch.map(_wireEntry).toList();
+      final key = await popKey?.key(code);
+      final String body;
+      if (key != null) {
+        // v2: the signature covers this exact string.
+        final contentsJson = jsonEncode(contents);
+        final ts = _clock().millisecondsSinceEpoch ~/ 1000;
+        body = jsonEncode({
+          'player_code': code,
+          'sender': 'windows',
+          'ts': ts,
+          'contents_json': contentsJson,
+          'signature': PopSigning.sign(key, ts, code, contentsJson),
+        });
+      } else {
+        body = jsonEncode({'player_code': code, 'contents': contents});
+      }
       http.Response response;
       try {
         response = await _post(
@@ -196,6 +216,12 @@ class ContentProofOfPlay {
         }
         // Anything else is a storage error: retried with the same id.
       }
+      return;
+    }
+    if (status == 401) {
+      // bad_signature / signature_required: keep the plays, check the key.
+      popKey?.recheck();
+      _log('signature refused (HTTP 401); kept, key re-checked');
       return;
     }
     if (status == 400) {

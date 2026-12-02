@@ -1,3 +1,4 @@
+import 'package:digital_signage/utils/playback_defaults.dart' show withoutPausedItems;
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -449,6 +450,9 @@ class CampaignZone {
         itemJson['height'] ??= effectiveHeight;
         return MediaItem.fromJson(itemJson);
       }).toList();
+      // Items paused in the CMS playlist editor do not play.
+      mediaItems = withoutPausedItems<MediaItem>(
+          mediaItems, (item) => item.settings?.isPaused);
     }
     return CampaignZone(
       id: _asInt(json["id"]),
@@ -1304,11 +1308,13 @@ class MediaItem {
           y: 0,
           width: _asInt(json['width']),
           height: _asInt(json['height']),
-          mediaItems: List<MediaItem>.from(
-            nestedMediaItems.map(
-              (x) => MediaItem.fromJson(x as Map<String, dynamic>),
-            ),
-          ),
+          mediaItems: withoutPausedItems<MediaItem>(
+              List<MediaItem>.from(
+                nestedMediaItems.map(
+                  (x) => MediaItem.fromJson(x as Map<String, dynamic>),
+                ),
+              ),
+              (item) => item.settings?.isPaused),
         ),
       ];
     }
@@ -1756,6 +1762,10 @@ class Settings {
         ratio: json["ratio"],
         volume: _asInt(json["volume"]),
         loop: json["loop"] ?? false,
+        // Deliberately NOT other_media_volume: the backend sends 0 there for
+        // every item, meaning "not set", so honouring it would mute zones.
+        // No player applies an other-media volume (see
+        // docs/WINDOWS_CMS_PARITY_DECISIONS.md).
         otherMediaDefaultVolume: _asInt(json["other_media_default_volume"]),
         isPaused: json["is_paused"],
         html: json["html"],
