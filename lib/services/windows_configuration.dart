@@ -45,6 +45,11 @@ const _objectKeys = {
   'manual_location',
 };
 
+/// "Turn display off" outside working hours waits for this long without
+/// keyboard, mouse or touch input before it powers the display down (again),
+/// like Windows' own screen timeout, so a PC someone is using stays usable.
+const displayOffIdleGrace = Duration(minutes: 5);
+
 /// Player Configuration on Windows: the desired state from the CMS,
 /// applied for real, persisted so it survives a restart, kept in force by a
 /// tick (working hours, scheduled brightness, volume and brightness
@@ -672,7 +677,7 @@ class WindowsConfiguration extends ChangeNotifier {
       return (
         status: 'applied',
         message: mode == 'display_off' && type != 'always'
-            ? 'Turns the display off (SC_MONITORPOWER) outside hours; displays that ignore it show black'
+            ? 'Turns the display off (SC_MONITORPOWER) outside hours once there has been no keyboard, mouse or touch input for 5 minutes; displays that ignore it show black'
             : ''
       );
     }
@@ -758,9 +763,16 @@ class WindowsConfiguration extends ChangeNotifier {
     hours = next;
     final displayOff = !next.open && next.mode == 'display_off';
     if (displayOff) {
-      // Asked again on every tick: any input or a display that wakes on
-      // its own would otherwise stay on all night.
-      await device.setDisplayPower(false);
+      // Asked again on every tick, so a stray touch or a display that wakes
+      // on its own does not stay on all night. But only once nobody has
+      // used the keyboard, mouse or touch for [displayOffIdleGrace]: on a
+      // PC someone is working at, the display went dark again within 30 s
+      // of every wake and the PC could not be used. An unattended screen
+      // has been idle far longer, so it still goes off at closing time.
+      final idle = await device.idleTime();
+      if (idle == null || idle >= displayOffIdleGrace) {
+        await device.setDisplayPower(false);
+      }
       _displayForcedOff = true;
     } else if (_displayForcedOff) {
       _displayForcedOff = false;

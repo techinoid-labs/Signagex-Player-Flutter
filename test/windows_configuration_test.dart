@@ -51,6 +51,12 @@ class FakeDevice implements WindowsDeviceControl {
   @override
   Future<void> setDisplayPower(bool on) async => power.add(on);
 
+  /// Null (unknown) by default, as before: the display is powered off.
+  Duration? idle;
+
+  @override
+  Future<Duration?> idleTime() async => idle;
+
   @override
   Future<bool> reboot() async {
     reboots++;
@@ -469,6 +475,49 @@ void main() {
       expect(config.working, isTrue);
       expect(device.power.last, isTrue);
       expect(changes.map((s) => s.open), [false, true]);
+    });
+
+    test('display_off leaves the display on while someone is using the PC',
+        () async {
+      final config = make();
+      await config.apply(fullForm()
+        ..['working_schedule'] = {
+          'type': 'custom',
+          'schedule': [
+            {'days': ['1111111'], 'from': '09:00', 'to': '17:00'}
+          ],
+          'off_hours': {'mode': 'display_off'}
+        });
+      device.power.clear();
+
+      // Closed, but the mouse moved a minute ago: not powered off.
+      device.idle = const Duration(minutes: 1);
+      now = DateTime(2026, 12, 7, 18, 0);
+      await config.tick();
+      expect(config.working, isFalse);
+      expect(device.power, isEmpty);
+
+      // Still in use on the next tick: still on.
+      device.idle = const Duration(seconds: 20);
+      now = DateTime(2026, 12, 7, 18, 1);
+      await config.tick();
+      expect(device.power, isEmpty);
+
+      // Left alone for 5 minutes: off, and kept off on later ticks.
+      device.idle = displayOffIdleGrace;
+      now = DateTime(2026, 12, 7, 18, 7);
+      await config.tick();
+      expect(device.power, [false]);
+      device.idle = const Duration(hours: 1);
+      now = DateTime(2026, 12, 7, 19, 0);
+      await config.tick();
+      expect(device.power, [false, false]);
+
+      // Opening time still wakes it.
+      now = DateTime(2026, 12, 8, 9, 0);
+      await config.tick();
+      config.close();
+      expect(device.power.last, isTrue);
     });
 
     test('off-hours content is pending until downloaded, then applied',

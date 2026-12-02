@@ -24,6 +24,10 @@ abstract class WindowsDeviceControl {
   /// Monitor power (SC_MONITORPOWER). Many HDMI displays ignore it.
   Future<void> setDisplayPower(bool on);
 
+  /// Time since the last keyboard, mouse or touch input in this session
+  /// (GetLastInputInfo), or null when it cannot be read.
+  Future<Duration?> idleTime();
+
   /// False when Windows refused the restart.
   Future<bool> reboot();
 
@@ -90,6 +94,25 @@ class RealWindowsDeviceControl implements WindowsDeviceControl {
       win32.SendInput(1, input, sizeOf<win32.INPUT>());
     } finally {
       calloc.free(input);
+    }
+  }
+
+  @override
+  Future<Duration?> idleTime() async {
+    if (!Platform.isWindows) return null;
+    final info = calloc<win32.LASTINPUTINFO>();
+    try {
+      info.ref.cbSize = sizeOf<win32.LASTINPUTINFO>();
+      if (win32.GetLastInputInfo(info) == 0) return null;
+      // Both are 32-bit millisecond tick counts; the mask keeps the
+      // difference right when GetTickCount wraps (every 49.7 days).
+      final ms = (win32.GetTickCount() - info.ref.dwTime) & 0xFFFFFFFF;
+      return Duration(milliseconds: ms);
+    } catch (error) {
+      _log('idle time unavailable: $error');
+      return null;
+    } finally {
+      calloc.free(info);
     }
   }
 
