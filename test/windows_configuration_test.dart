@@ -489,7 +489,11 @@ void main() {
         };
       final ack = await config.apply(form);
       expect(ack['results']['working_schedule']['status'], 'pending');
-      await Future<void>.delayed(const Duration(milliseconds: 200));
+      // Wait for the download and the file write, not a fixed 200 ms: on a
+      // busy machine they took longer and the check ran too early.
+      await _until(() => config.offHoursMediaPath != null &&
+          reports.isNotEmpty &&
+          reports.last['results']['working_schedule']['status'] == 'applied');
       config.close();
       expect(config.offHoursMediaPath, isNotNull);
       expect(config.offHoursVideo, isFalse);
@@ -512,7 +516,9 @@ void main() {
             'content': {'url': 'https://cdn.example/a.mp4'}
           }
         });
-      await Future<void>.delayed(const Duration(milliseconds: 200));
+      await _until(() =>
+          reports.isNotEmpty &&
+          reports.last['results']['working_schedule']['status'] == 'failed');
       config.close();
       expect(reports.last['results']['working_schedule']['status'], 'failed');
       expect(config.offHoursMediaPath, isNull);
@@ -662,4 +668,14 @@ void main() {
       expect(config.manualLocation, isNull);
     });
   });
+}
+
+/// Polls [done] until it is true, for at most [timeout]; the test's own
+/// expectations then report what went wrong if it never became true.
+Future<void> _until(bool Function() done,
+    {Duration timeout = const Duration(seconds: 5)}) async {
+  final end = DateTime.now().add(timeout);
+  while (!done() && DateTime.now().isBefore(end)) {
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+  }
 }
