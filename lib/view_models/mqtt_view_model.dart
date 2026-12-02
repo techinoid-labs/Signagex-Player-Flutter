@@ -330,6 +330,8 @@ class MqttViewModel extends ChangeNotifier {
       notifyListeners();
     };
     interactivity.closedForHours = () => !config.working;
+    // Connectivity > data saving mode: CMS log lines go out every 15 minutes.
+    _mqttClientService.dataSaving = () => config.dataSaving;
     final shots = ProofScreenshots.instance
       ..playerCode = (() => _topic)
       ..capture = windows_capture.captureWindowsDesktop
@@ -362,7 +364,9 @@ class MqttViewModel extends ChangeNotifier {
       final base = await getApplicationSupportDirectory();
       final remote = RemoteViewV2(
         directory: Directory('${base.path}${Platform.pathSeparator}remote-v2'),
-        input: WindowsRemoteInput(_config.device),
+        input: WindowsRemoteInput(_config.device,
+            kioskBack: () =>
+                kioskCovering && KioskCampaignService.instance.requestBack()),
         protect: dpapiProtect,
         unprotect: dpapiUnprotect,
       )
@@ -574,6 +578,8 @@ class MqttViewModel extends ChangeNotifier {
     }
   }
 
+  /// Legacy remote view v1 frame (a plain JPEG to {code}/remote). No longer
+  /// called: remote view and the CMS preview use RemoteViewV2's sealed frames.
   Future<void> captureAndSendScreenshot(String topic) async {
     try {
       Uint8List? imageBytes;
@@ -3932,43 +3938,17 @@ EOF
     final normalizedAction = (jsonObj["action"] ?? "").toString().toLowerCase();
     switch (normalizedAction) {
       case "start_remote_view":
-        _startRemoteView();
-        return;
       case "stop_remote_view":
-        _stopRemoteView();
-        return;
       case "press_home":
-        if (Platform.isWindows) deviceSettings.showDesktopForWindows();
-        return;
       case "press_back":
-        // Over a kiosk campaign, Back goes one screen back in the kiosk.
-        if (kioskCovering && KioskCampaignService.instance.requestBack()) return;
-        if (Platform.isWindows) deviceSettings.restoreWindowsForWindows();
-        return;
       case "send_text":
-        {
-          // W22: previously only wrote the clipboard -- nothing ever
-          // actually typed/pasted it anywhere, so remote text entry never
-          // reached a real input regardless of what had focus.
-          final text = (jsonObj["message"] ?? "").toString();
-          if (text.isNotEmpty) {
-            await Clipboard.setData(ClipboardData(text: text));
-            if (Platform.isWindows) {
-              await deviceSettings.simulatePasteForWindows();
-            }
-          }
-        }
-        return;
       case "click":
-        {
-          if (Platform.isWindows) {
-            final x = (jsonObj["x"] as num?)?.round();
-            final y = (jsonObj["y"] as num?)?.round();
-            if (x != null && y != null) {
-              deviceSettings.simulateClickForWindows(x, y);
-            }
-          }
-        }
+        // Legacy remote view v1: unsigned (anyone on the shared broker could
+        // click or type on this PC) and its frames were plain JPEGs of the
+        // whole desktop. The CMS only uses the signed, sealed v2 session
+        // (RemoteViewV2: click, drag, type, Back incl. kiosk Back, Home),
+        // which also feeds the CMS live preview. Ignored, as on Android.
+        _debugLog('ignored legacy remote v1 $normalizedAction (remote view v2 only)');
         return;
     }
 
@@ -4545,7 +4525,6 @@ EOF
   Timer? _timerOfCampaign;
 
   Timer? _heartbeatTimer;
-  Timer? _screenshotTimer;
   Timer? _resourceUsageTimer;
   final DateTime _appStartTime = DateTime.now();
 
@@ -4555,16 +4534,13 @@ EOF
   // Offline / empty Resource Usage graphs even while content was actively
   // playing. Re-send both on a recurring basis instead.
   //
-  // Remote View: Android only streams screenshots on an explicit
-  // start_remote_view/stop_remote_view command from the backend, but that's
-  // unconfirmed for this platform -- there's no evidence the dashboard
-  // actually sends that command for a "windows" player. Rather than bet
-  // Remote View entirely on an unverified inbound command, always send a
-  // baseline low-rate screenshot (so Remote View has *something* even if
-  // that command never arrives), and speed up to Android's ~2s cadence if
-  // start_remote_view does show up.
+  // No screenshots here. This used to send a JPEG of the whole desktop to
+  // {code}/remote every 15 s, unencrypted, on the shared broker, whatever
+  // window was in front (and under data saving too). The CMS live preview
+  // and Remote View use the signed v2 session (RemoteViewV2), which only
+  // captures while a viewer holds a lease, and seals every frame.
   void _startPeriodicReporting() {
-    _debugLog('_startPeriodicReporting: heartbeat/resource-usage/screenshot timers starting for topic $globleTopic');
+    _debugLog('_startPeriodicReporting: heartbeat/resource-usage timers starting for topic $globleTopic');
     _heartbeatTimer?.cancel();
     _heartbeatTimer = Timer.periodic(const Duration(seconds: 30), (_) async {
       if (globleTopic.isEmpty) return;
@@ -4598,8 +4574,6 @@ EOF
     _resourceUsageTimer =
         Timer.periodic(const Duration(minutes: 5), (_) => _sendResourceUsage());
     _sendResourceUsage();
-
-    _startBaselineScreenshots();
   }
 
   void _stopPeriodicReporting() {
@@ -4607,41 +4581,6 @@ EOF
     _heartbeatTimer = null;
     _resourceUsageTimer?.cancel();
     _resourceUsageTimer = null;
-    _screenshotTimer?.cancel();
-    _screenshotTimer = null;
-    _remoteViewActive = false;
-  }
-
-  bool _remoteViewActive = false;
-
-  void _startBaselineScreenshots() {
-    _screenshotTimer?.cancel();
-    _screenshotTimer =
-        Timer.periodic(const Duration(seconds: 15), (_) async {
-      if (globleTopic.isEmpty) return;
-      await captureAndSendScreenshot(globleTopic);
-    });
-    if (globleTopic.isNotEmpty) captureAndSendScreenshot(globleTopic);
-  }
-
-  void _startRemoteView() {
-    if (globleTopic.isEmpty) return;
-    _remoteViewActive = true;
-    _screenshotTimer?.cancel();
-    // Matches the working Android player's ~1-2s capture rate while a
-    // Remote View session is actually open on the dashboard.
-    _screenshotTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
-      await captureAndSendScreenshot(globleTopic);
-    });
-    captureAndSendScreenshot(globleTopic);
-  }
-
-  void _stopRemoteView() {
-    _remoteViewActive = false;
-    // Drop back to the baseline rate rather than stopping entirely --
-    // still paired and playing, so Remote View should still show
-    // something if opened again without a fresh start_remote_view.
-    _startBaselineScreenshots();
   }
 
   int get currentIndexOfCapmaign => _currentIndexOfCapmaign;

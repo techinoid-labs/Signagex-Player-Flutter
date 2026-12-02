@@ -485,7 +485,7 @@ class WindowsConfiguration extends ChangeNotifier {
         }
         final notes = <String>[
           if (map['data_saving_mode'] == true)
-            'data saving pauses new downloads and resource-usage reports; event logs are still sent as they happen',
+            'data saving pauses new downloads and resource-usage reports, and sends event logs every 15 minutes',
           if (restriction == 'wifi' || restriction == 'wired')
             'new content downloads only on ${restriction == 'wifi' ? 'Wi-Fi' : 'wired Ethernet'}',
           if (parseScheduleRanges(map['schedule']).isNotEmpty)

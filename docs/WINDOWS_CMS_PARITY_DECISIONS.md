@@ -42,7 +42,7 @@ Branch `feat/windows-cms-parity`. Source of the gap list: signageX-backend `docs
 | Reboot (S13) | `Restart-Computer -Force` at the due minute, once per minute (prefs stamp), never within 5 minutes of app start. If Windows refuses, the player app restarts | CMS: "other devices restart the device app" |
 | apply_app_updates (S03) | On: the update banner installs silently through the verified, retry-bounded `runInstallerSilently`. The install is held while the download policy forbids downloads. Off: unchanged; the banner still offers a tap | CMS help. Keeping the tap path avoids a regression for screens where someone taps |
 | Download policy (S26-S28) | Only new downloads wait. With no restriction (the default) a publish applies at once, exactly as before. With a restriction, a publish whose files are all cached applies at once; one that needs new files is held (persisted, the latest replaces an older one) while the screen keeps playing what it has, then applied when allowed. Data saving also pauses `resource_usage` | CMS: "until then the device keeps playing what it already has" |
-| Data saving: logs every 15 minutes | **Not done.** Event logs are still sent as they happen; the result message says so | Would need batching at every log call site |
+| Data saving: logs every 15 minutes | Done. `DataSavingLogBatcher` holds every `player_logs` publish in `MqttClientService.publish` and sends the batch every 15 minutes, as on Android. Up to 300 lines are kept and a batch waits while offline; turning data saving off sends what waited at once | CMS help. One choke point instead of every log call site |
 | Content update interval (S24) | Unchanged: it only sends `request_playback`; it never delays a CMS publish | Lead rule |
 | Logo (S17) | Downloaded (PNG/JPEG/WebP, at most 2 MB), shown on start-up, pairing, no-content (when "hide messages" is on), stopped and closed screens | CMS logo help |
 | hide_no_campaign_messages (S04) | Shows the logo (custom or SignageX) instead of a blank screen | CMS: "Shows only your logo instead of a message" |
@@ -80,4 +80,8 @@ Branch `feat/windows-cms-parity`. Source of the gap list: signageX-backend `docs
 ## Still not done
 
 - **C17, CMS-triggered OTA.** The backend has no Windows OTA contract, so this needs backend work first. Auto-update through the release feed works.
-- **Legacy remote v1 handlers.** The unsigned `click` / `send_text` / `press_*` handlers on `{code}/remote` are unchanged. The CMS no longer sends them, so removing them is a follow-up.
+- ~~Legacy remote v1 handlers~~: **removed 2026-12-03**, as on Android.
+  - The player sent an unencrypted JPEG of the whole desktop to `{code}/remote` every 15 s, and every 2 s on `start_remote_view`, from the moment reporting started.
+  - The unsigned `click` / `send_text` / `press_*` let anyone on the shared broker drive the PC.
+  - The CMS sends none of these: it only joins a v2 session when the screen's `remote/v2/hello` exists, and its live preview uses that session.
+  - v2 Back now also steps back inside a kiosk (`WindowsRemoteInput.kioskBack`), which v1 Back did.

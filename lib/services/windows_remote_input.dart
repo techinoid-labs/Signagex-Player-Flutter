@@ -11,8 +11,13 @@ import 'windows_device_control.dart';
 /// Remote View v2 input on Windows, straight through user32 (SendInput):
 /// no PowerShell per tap, so a click lands within milliseconds.
 class WindowsRemoteInput implements RemoteInput {
-  WindowsRemoteInput(this.device);
+  WindowsRemoteInput(this.device, {this.kioskBack});
   final WindowsDeviceControl device;
+
+  /// Over a kiosk campaign, Back goes one screen back inside the kiosk
+  /// (the kiosk page keeps no browser history, so Alt+Left does nothing
+  /// there). Returns true when the kiosk took it.
+  final bool Function()? kioskBack;
 
   void _mouse(int flags) {
     final input = calloc<win32.INPUT>();
@@ -79,7 +84,8 @@ class WindowsRemoteInput implements RemoteInput {
 
   @override
   Future<void> back() async {
-    // Alt+Left: Back in a web page; a kiosk page with no history ignores it.
+    if (kioskBack?.call() == true) return;
+    // Alt+Left: Back in a web page.
     _key(win32.VK_MENU);
     _key(win32.VK_LEFT);
     _key(win32.VK_LEFT, up: true);

@@ -13,6 +13,7 @@ import 'package:typed_data/typed_data.dart';
 
 import 'app_sdk.dart';
 import 'content_pop.dart';
+import 'data_saving_log_batcher.dart';
 
 import 'package:digital_signage/utils/debug_log.dart' as debug;
 import 'package:digital_signage/utils/globle_variable.dart';
@@ -628,6 +629,16 @@ class MqttClientService {
   // the CMS's retained playback message with our own player_details or log
   // line: a screen that was closed while content was published reopened to
   // nothing, and never acknowledged it. content_synced also asks for QoS 1.
+  /// Connectivity > data saving mode is on (set by the configuration): CMS
+  /// log lines are batched every 15 minutes by [logBatcher].
+  bool Function()? dataSaving;
+
+  late final DataSavingLogBatcher logBatcher = DataSavingLogBatcher(
+    send: (topic, message) => _publishNow(topic, message, MqttQos.atMostOnce, false),
+    holding: () => dataSaving?.call() == true,
+    canSend: () => isConnected,
+  );
+
   void publish(String topic, String message,
       {MqttQos qos = MqttQos.atMostOnce, bool? retain}) {
     retain ??= topic.endsWith('/player_status');
@@ -639,6 +650,14 @@ class MqttClientService {
       _debugLog('publish($topic): SKIPPED, topic is empty');
       return;
     }
+    if (logBatcher.offer(topic, message)) {
+      _debugLog('publish($topic): log line held for the data saving batch');
+      return;
+    }
+    _publishNow(topic, message, qos, retain);
+  }
+
+  void _publishNow(String topic, String message, MqttQos qos, bool retain) {
     final taggedMessage = _withSenderTag(message);
     if (_client.connectionStatus?.state == MqttConnectionState.connected) {
       // Convert string to Uint8Buffer
