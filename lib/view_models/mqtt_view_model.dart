@@ -39,6 +39,7 @@ import 'package:digital_signage/services/diagnostic_upload_service.dart';
 import 'package:digital_signage/services/update_check_service.dart'
     show appBuildId, takePendingUpdateOutcome;
 import 'package:digital_signage/utils/time_range_utils.dart';
+import 'package:digital_signage/utils/test_device_identity.dart';
 import 'package:digital_signage/utils/url_encoding_utils.dart';
 import 'package:digital_signage/utils/globle_variable.dart';
 import 'package:digital_signage/utils/windows_screen_capture.dart'
@@ -950,7 +951,8 @@ class MqttViewModel extends ChangeNotifier {
       return 'Error: ${result.stderr}';
     }
 
-    return result.stdout.trim();
+    // A local test build may carry its own identity (never set in release).
+    return selectDeviceIdentity(result.stdout.trim());
   }
 
   Future<void> fetchSystemInfo() async {
@@ -1327,6 +1329,11 @@ $w.Stop()
         _debugLog('getSystemDataForWindows: raw WMI JSON: $output');
 
         final Map<String, dynamic> systemInfo = jsonDecode(output);
+        // Same identity as getDeviceID() (a local test build's override).
+        // Release builds leave the WMI value untouched.
+        if (testDeviceIdOverride.trim().isNotEmpty) {
+          systemInfo["DeviceID"] = selectDeviceIdentity('');
+        }
         devicesinfo["sender"] = "windows";
         devicesinfo["time_zone"] = systemInfo["TimeZone"];
         devicesinfo["mac_address"]["platform"] = "Windows";
