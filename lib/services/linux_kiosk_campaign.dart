@@ -424,6 +424,39 @@ class KioskApproval {
   }
 }
 
+/// Content approved in the CMS to play on this screen while its kiosk runs
+/// (`data.interrupts`): between [startsAt] and [endsAt] the kiosk steps aside
+/// and scheduled signage plays (the server sends only the approved item
+/// then). Never starts during a customer session.
+class KioskInterrupt {
+  final String id;
+  final String? name;
+  final DateTime startsAt;
+  final DateTime endsAt;
+  const KioskInterrupt(this.id, this.name, this.startsAt, this.endsAt);
+
+  bool activeAt(DateTime now) => !now.isBefore(startsAt) && now.isBefore(endsAt);
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'starts_at': startsAt.toUtc().toIso8601String(),
+        'ends_at': endsAt.toUtc().toIso8601String(),
+      };
+
+  static KioskInterrupt? fromJson(Object? json) {
+    if (json is! Map) return null;
+    final id = '${json['id'] ?? ''}'.trim();
+    final starts = DateTime.tryParse('${json['starts_at'] ?? ''}');
+    final ends = DateTime.tryParse('${json['ends_at'] ?? ''}');
+    if (id.isEmpty || starts == null || ends == null || !ends.isAfter(starts)) return null;
+    // Never longer than 15 minutes, whatever arrives.
+    final cap = starts.add(const Duration(minutes: 15));
+    final name = json['name'] == null ? null : '${json['name']}';
+    return KioskInterrupt(id, name, starts, ends.isAfter(cap) ? cap : ends);
+  }
+}
+
 /// Everything scheduled on this screen, as last received.
 class KioskScheduleSet {
   /// IANA zone of the screen's clock (null: the device's own zone).
@@ -432,7 +465,19 @@ class KioskScheduleSet {
 
   /// Clashing campaigns waiting for approval on this screen (not scheduled).
   final List<KioskApproval> approvals;
-  const KioskScheduleSet(this.timeZone, this.entries, [this.approvals = const []]);
+
+  /// Breaks for content approved in the CMS (see [KioskInterrupt]).
+  final List<KioskInterrupt> interrupts;
+  const KioskScheduleSet(this.timeZone, this.entries,
+      [this.approvals = const [], this.interrupts = const []]);
+
+  /// The break that should be on at [now], if any.
+  KioskInterrupt? interruptAt(DateTime now) {
+    for (final i in interrupts) {
+      if (i.activeAt(now)) return i;
+    }
+    return null;
+  }
 
   static const empty = KioskScheduleSet(null, []);
 
@@ -442,6 +487,7 @@ class KioskScheduleSet {
         'time_zone': timeZone,
         'campaigns': [for (final e in entries) e.toJson()],
         'approvals': [for (final a in approvals) a.toJson()],
+        'interrupts': [for (final i in interrupts) i.toJson()],
       };
 
   static KioskScheduleSet fromJson(Object? json, {String? frontendBase}) {
@@ -466,7 +512,15 @@ class KioskScheduleSet {
         if (approval != null && requests.add(approval.requestId)) approvals.add(approval);
       }
     }
-    return KioskScheduleSet(zone.isEmpty ? null : zone, entries, approvals);
+    final interrupts = <KioskInterrupt>[];
+    final rawInterrupts = json['interrupts'];
+    if (rawInterrupts is List) {
+      for (final item in rawInterrupts) {
+        final interrupt = KioskInterrupt.fromJson(item);
+        if (interrupt != null) interrupts.add(interrupt);
+      }
+    }
+    return KioskScheduleSet(zone.isEmpty ? null : zone, entries, approvals, interrupts);
   }
 }
 
@@ -856,6 +910,10 @@ class KioskCampaignService extends ChangeNotifier {
   int _failures = 0;
   DateTime? _fallbackUntil;
 
+  /// The approved break in progress: the kiosk steps aside until it ends.
+  KioskInterrupt? _break;
+  KioskInterrupt? get currentBreak => _break;
+
   /// The approval to show on screen now: null when none is pending, or while
   /// a customer is in a session (the prompt never interrupts one).
   final ValueNotifier<KioskApproval?> approvalPrompt = ValueNotifier(null);
@@ -923,7 +981,29 @@ class KioskCampaignService extends ChangeNotifier {
   /// True while the kiosk should cover scheduled signage.
   bool get showing =>
       _active != null &&
+      _break == null &&
       (_fallbackUntil == null || _clock().isAfter(_fallbackUntil!));
+
+  /// Starts or ends an approved break. One starts only between sessions;
+  /// once on, it runs to its end.
+  void _updateBreak() {
+    final now = _clock();
+    final due = _schedule.interruptAt(now);
+    final keep = _break != null && _break!.activeAt(now) ? _break : null;
+    final next = keep ??
+        (due != null && _active != null && _state != KioskPageState.session ? due : null);
+    if (next?.id == _break?.id) return;
+    if (next == null) {
+      _log('break over: kiosk back on screen');
+    } else {
+      _log('break for approved content${next.name == null ? '' : ' (${next.name})'} until ${next.endsAt.toUtc().toIso8601String()}');
+    }
+    _break = next;
+    // The page is taken down for the break and loads again after it.
+    _state = KioskPageState.none;
+    _shownAt = now;
+    notifyListeners();
+  }
 
   void _log(String message) {
     unawaited(debug.debugLog('Kiosk', message));
@@ -985,6 +1065,7 @@ class KioskCampaignService extends ChangeNotifier {
       _log('${_schedule.approvals.length} campaign(s) waiting for approval on this screen');
     }
     _updatePrompt();
+    _updateBreak();
     _log(message.clear
         ? 'schedule cleared: no kiosk campaigns on this screen'
         : 'schedule received: ${message.schedule.entries.length} campaign(s)');
@@ -1347,6 +1428,9 @@ class KioskCampaignService extends ChangeNotifier {
     }
     // Window opens or closes, a clock or time-zone change: re-check.
     _evaluate();
+    // An approved break starts (between sessions) or ends.
+    _updateBreak();
+    if (_break != null) return;
 
     // Back from a fallback with nothing else to do: try the page again.
     if (_fallbackUntil != null && now.isAfter(_fallbackUntil!) && _pending == null && !_pendingClear) {
