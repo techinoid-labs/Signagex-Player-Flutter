@@ -640,4 +640,77 @@ void main() {
       service.dispose();
     });
   });
+
+  group('approved breaks', () {
+    late Directory temp;
+    setUp(() async => temp = await Directory.systemTemp.createTemp('kiosk-break-'));
+    tearDown(() async => temp.delete(recursive: true));
+
+    final kiosk = KioskPayload.fromJson({
+      'campaign_id': 'k',
+      'name': 'Day pass',
+      'version_id': 'k-1',
+      'version_no': 1,
+      'published_at': '2026-12-01T06:00:00.000Z',
+      'url': 'https://api.example.com/v1/kiosk-runtime/k-1?player=ABC123',
+      'player_url': 'https://app.example.com/kiosk-play?runtime=k-1',
+    })!;
+
+    String message([List<Map<String, dynamic>> interrupts = const []]) => jsonEncode({
+          'action': 'kiosk_schedule',
+          'data': {
+            'campaigns': [
+              {...kiosk.toJson(), 'schedule': null, 'source': 'player'},
+            ],
+            'approvals': [],
+            'interrupts': interrupts,
+          },
+        });
+
+    test('breaks are read, kept to 15 minutes, and bad ones skipped', () {
+      final set = KioskMessage.parse(message([
+        {'id': 'a', 'name': 'Promo', 'starts_at': '2026-12-03T10:00:00Z', 'ends_at': '2026-12-03T10:00:30Z'},
+        {'id': 'b', 'starts_at': '2026-12-03T11:00:00Z', 'ends_at': '2026-12-03T13:00:00Z'},
+        {'id': 'c', 'starts_at': 'soon', 'ends_at': '2026-12-03T10:00:30Z'},
+        {'id': 'd', 'starts_at': '2026-12-03T10:00:30Z', 'ends_at': '2026-12-03T10:00:00Z'},
+      ]))!.schedule;
+      expect(set.interrupts.map((i) => i.id), ['a', 'b']);
+      expect(set.interrupts[1].endsAt, DateTime.utc(2026, 12, 3, 11, 15));
+      expect(set.interruptAt(DateTime.utc(2026, 12, 3, 10, 0, 10))?.id, 'a');
+      expect(set.interruptAt(DateTime.utc(2026, 12, 3, 10, 0, 30)), isNull, reason: 'end excluded');
+      // Older messages without the field: no breaks.
+      expect(KioskMessage.parse(jsonEncode({'action': 'kiosk_schedule', 'data': {'campaigns': []}}))!
+          .schedule.interrupts, isEmpty);
+    });
+
+    test('the kiosk steps aside between sessions, then comes back by itself', () async {
+      final cache = KioskCache(temp);
+      await cache.saveDocument(kiosk, document('k-1'));
+      var now = DateTime.utc(2026, 12, 3, 10, 0);
+      final service = KioskCampaignService(cache: cache, clock: () => now);
+      await service.handleMessage(message());
+      expect(service.showing, isTrue);
+
+      // A customer is using the kiosk: the break waits.
+      service.debugSetState(KioskPageState.session);
+      await service.handleMessage(message([
+        {'id': 'i-1', 'name': 'Promo', 'starts_at': '2026-12-03T10:00:00Z', 'ends_at': '2026-12-03T10:00:35Z'},
+      ]));
+      expect(service.showing, isTrue, reason: 'never cut a customer off');
+      expect(service.currentBreak, isNull);
+
+      service.onPageTitle('sxk:idle');
+      now = DateTime.utc(2026, 12, 3, 10, 0, 5);
+      service.debugTick();
+      expect(service.currentBreak?.id, 'i-1');
+      expect(service.showing, isFalse, reason: 'signage plays the approved item');
+      expect(service.active, isNotNull, reason: 'the kiosk itself stays scheduled');
+
+      now = DateTime.utc(2026, 12, 3, 10, 0, 40);
+      service.debugTick();
+      expect(service.currentBreak, isNull);
+      expect(service.showing, isTrue);
+      service.dispose();
+    });
+  });
 }
