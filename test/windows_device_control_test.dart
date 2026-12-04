@@ -25,4 +25,14 @@ void main() {
     expect(script,
         contains(r"-WorkingDirectory 'C:\Program Files\O''Brien Signage'"));
   });
+
+  test('the working directory is the exe folder on any machine running the '
+      'tests (CI runs them on Linux)', () {
+    String dirOf(String exe) => RegExp(r"-WorkingDirectory '([^']*)'")
+        .firstMatch(RealWindowsDeviceControl.selfRelaunchArguments(1, exe).last)!
+        .group(1)!;
+    expect(dirOf(r'C:\SignageX\SignageXPlayer.exe'), r'C:\SignageX');
+    expect(dirOf(r'C:\SignageXPlayer.exe'), r'C:\');
+    expect(dirOf('C:/SignageX/SignageXPlayer.exe'), 'C:/SignageX');
+  });
 }

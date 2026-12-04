@@ -146,7 +146,13 @@ class RealWindowsDeviceControl implements WindowsDeviceControl {
   /// screen was left with no player at all. Found in the live run on a PC
   /// (Remote View "Restart player" with no watchdog running).
   static List<String> selfRelaunchArguments(int pid, String exe) {
-    final dir = File(exe).parent.path;
+    // Cut at the last separator ourselves: File.parent follows the platform
+    // running the code, so on the Linux CI machine a Windows path had no
+    // parent and the working directory came out as ".".
+    final cut = exe.lastIndexOf(RegExp(r'[\\/]'));
+    var dir = cut > 0 ? exe.substring(0, cut) : exe;
+    // C:\Player.exe -> C:\ (not "C:", which means "current folder on C:").
+    if (dir.endsWith(':')) dir = '$dir\\';
     return [
       '-NoProfile',
       '-NonInteractive',
