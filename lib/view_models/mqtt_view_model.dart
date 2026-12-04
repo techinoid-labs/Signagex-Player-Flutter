@@ -141,6 +141,23 @@ enum MqttState {
   return (startReporting: !reporting, state: current);
 }
 
+/// Whether a change in the OS network reading restarts playback from the
+/// stored campaign/playlist.
+///
+/// Before, both losing and getting back the network re-read the stored
+/// content and started it again from the first item, so every network blip
+/// restarted whatever was on screen. A screen already playing its content now
+/// plays on (offline it plays from the device's copies; MQTT reconnects by
+/// itself and anything published meanwhile arrives then). A stopped screen
+/// stays stopped: only the `player/connection` poll resumes it. Every other
+/// state (first start, offline boot, download in progress, no-network page)
+/// is restored as before.
+@visibleForTesting
+bool connectivityChangeRestartsPlayback(MqttState current) =>
+    current != MqttState.campaignScreen &&
+    current != MqttState.playlistScreen &&
+    current != MqttState.playerStopped;
+
 class MqttViewModel extends ChangeNotifier {
   final MqttClientService _mqttClientService;
   final DeviceSettingsViewModel deviceSettings = DeviceSettingsViewModel();
@@ -760,6 +777,11 @@ class MqttViewModel extends ChangeNotifier {
           'osNetworkConnectivityStream: hasConnection=$hasConnection '
           'storedJsonObjAction=${storedJsonObj["action"]} currentState=$_state');
 
+      final hasStoredContent = storedJsonObj["action"] == "publish_playlist" ||
+          storedJsonObj["action"] == "publish_campaign";
+      final leaveScreen =
+          hasStoredContent && !connectivityChangeRestartsPlayback(_state);
+
       if (hasConnection) {
         unawaited(retryQueuedAdProofOfPlay());
         print("this is data $storedJsonObj");
@@ -772,6 +794,10 @@ class MqttViewModel extends ChangeNotifier {
           }
           if (globleTopic.isNotEmpty) {
             publishMessage(globleTopic, jsonEncode(deviceInfoMap));
+          }
+          if (leaveScreen) {
+            _debugLog('network back: playback left alone ($_state)');
+            return;
           }
           _playListModel = playListModelFromJson(jsonEncode(storedJsonObj));
           // W14: see the matching comment at the main publish_playlist
@@ -801,6 +827,10 @@ class MqttViewModel extends ChangeNotifier {
           if (globleTopic.isNotEmpty) {
             publishMessage(globleTopic, jsonEncode(deviceInfoMap));
           }
+          if (leaveScreen) {
+            _debugLog('network back: playback left alone ($_state)');
+            return;
+          }
           _campaignModel = normalizeCampaignResponse(
             campaignModelFromJson(jsonEncode(storedJsonObj)),
             storedJsonObj,
@@ -821,6 +851,11 @@ class MqttViewModel extends ChangeNotifier {
           _mqttConnection();
         }
       } else {
+        if (leaveScreen) {
+          _debugLog(
+              'network lost: playing on with the content on the screen ($_state)');
+          return;
+        }
         if (storedJsonObj["action"] == "publish_playlist") {
           _playListModel = playListModelFromJson(jsonEncode(storedJsonObj));
           // W14: see the matching comment at the main publish_playlist
