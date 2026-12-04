@@ -9,6 +9,10 @@ on:
   push:
   pull_request:
 
+# Least privilege: the jobs only check out and run analyze/test.
+permissions:
+  contents: read
+
 jobs:
   analyze-test:
     runs-on: ubuntu-latest

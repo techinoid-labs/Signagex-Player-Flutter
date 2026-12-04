@@ -1,3 +1,4 @@
+import 'package:digital_signage/widgets/configured_surface.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'; // Import for keyboard events
 import 'package:provider/provider.dart';
@@ -55,7 +56,22 @@ class _NoContentViewState extends State<NoContentView> {
               // Player Configuration's "Hide helpful messages" setting --
               // shows a blank screen instead of the no-campaign message when
               // enabled (settings.hide_no_campaign_messages).
-              if (hideMessages) return const SizedBox.expand();
+              // The CMS: "Shows only your logo instead of a message".
+              if (hideMessages) {
+                return Center(
+                  child: ConfiguredPlayerLogo(
+                    width: 320,
+                    height: 160,
+                    fallback: Image.asset(
+                      "assets/images/Logo.png",
+                      height: 160,
+                      width: 160,
+                      color: Colors.white,
+                      fit: BoxFit.contain,
+                    ),
+                  ),
+                );
+              }
               return Center(
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,

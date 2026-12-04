@@ -101,6 +101,10 @@ class InteractivityController {
   /// to play on top, which shows above it.
   bool Function() kioskCovering = () => false;
 
+  /// True outside the working schedule (Player Configuration -> Schedule):
+  /// the screen is closed, so no trigger plays (the CMS: "Stops playback").
+  bool Function() closedForHours = () => false;
+
   /// Tells the CMS why an explicit request (Run now, Local API) did nothing.
   void Function(String message)? warn;
 
@@ -116,6 +120,14 @@ class InteractivityController {
     if (_playback == null && _queue.isEmpty) return;
     if (overlay) return;
     log('a kiosk campaign is showing: trigger content stopped');
+    _stopPlayback();
+  }
+
+  /// The screen just closed for the night (working schedule): whatever a
+  /// trigger is playing ends, on top or not, and nothing queued follows.
+  void stopForClosedHours() {
+    if (_playback == null && _queue.isEmpty) return;
+    log('outside working hours: trigger content stopped');
     _stopPlayback();
   }
 
@@ -399,6 +411,13 @@ class InteractivityController {
   /// Fires [it] if its gate passes. Returns whether it fired.
   bool _fire(Interactivity it, String condition) {
     final source = condition.split(' ').first;
+    if (closedForHours()) {
+      log('"${it.name}" via $condition not fired: outside working hours');
+      if (source == 'on_demand' || source == 'local_api') {
+        warn?.call('Trigger ${it.name} not played: the screen is outside its working hours');
+      }
+      return false;
+    }
     final onTop = _passesKiosk(it, source);
     if (kioskCovering() && !onTop) {
       log('"${it.name}" via $condition not fired: a kiosk campaign is showing');

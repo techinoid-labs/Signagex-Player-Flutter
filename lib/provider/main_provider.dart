@@ -23,6 +23,8 @@ import '../views/no_internet_view.dart';
 import '../views/play_list_view.dart';
 import '../views/player_stopped_view.dart';
 import '../widgets/kiosk_surface.dart';
+import '../widgets/configured_surface.dart';
+import '../services/windows_configuration.dart';
 
 class MqttProvider extends StatefulWidget {
   final Widget child;
@@ -111,13 +113,24 @@ class _MqttProviderState extends State<MqttProvider> {
                   ),
                   // A scheduled kiosk campaign covers signage (which keeps
                   // running offstage underneath).
-                  KioskSurface(
-                    state: viewModel.state,
-                    child: _getScreenForState(viewModel.state),
+                  // Outside the working schedule the playback screens (and
+                  // a kiosk over them) give way to the off-hours screen.
+                  ConfiguredScheduleGate(
+                    applySchedule: const [
+                      MqttState.campaignScreen,
+                      MqttState.playlistScreen,
+                      MqttState.noContent,
+                    ].contains(viewModel.state),
+                    child: KioskSurface(
+                      state: viewModel.state,
+                      child: _getScreenForState(viewModel.state),
+                    ),
                   ),
                   // Trigger content, over whichever screen is showing. Over
                   // a kiosk only a Local API play-on-top trigger gets here.
-                  if (interactive != null)
+                  if (interactive != null &&
+                      (!Platform.isWindows ||
+                          WindowsConfiguration.instance.working))
                     Positioned.fill(
                       child: InteractivityContentView(
                         key: ValueKey(

@@ -13,6 +13,7 @@ import 'package:typed_data/typed_data.dart';
 
 import 'app_sdk.dart';
 import 'content_pop.dart';
+import 'data_saving_log_batcher.dart';
 
 import 'package:digital_signage/utils/debug_log.dart' as debug;
 import 'package:digital_signage/utils/globle_variable.dart';
@@ -28,12 +29,91 @@ const String mqttWebSocketPath = '/mqtt';
 Future<void> _debugLog(String message) =>
     debug.debugLog('MqttClientService', message);
 
+/// A fresh id for one MQTT connection (status `session`).
+String newStatusSession() {
+  final random = Random.secure();
+  final bytes = List<int>.generate(8, (_) => random.nextInt(256));
+  return '${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}-'
+      '${bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join()}';
+}
+
+/// Adds the connection's `session` to a `{status: online|offline}` message
+/// that has none. Anything else is returned unchanged.
+String withStatusSession(String message, String session) {
+  try {
+    final decoded = jsonDecode(message);
+    if (decoded is! Map || decoded['status'] == null) return message;
+    if (decoded['session'] is String && (decoded['session'] as String).isNotEmpty) {
+      return message;
+    }
+    return jsonEncode({...decoded, 'session': session});
+  } catch (_) {
+    return message;
+  }
+}
+
+/// Commands that must run only when sent, never when the broker replays a
+/// retained copy after a reconnect.
+const retainedOneShotActions = <String>{
+  'action_reboot',
+  'action_send_logs',
+  'play_on_demand',
+  'stop_on_demand',
+  'run_interactivity',
+  'request_now_playing',
+  'capture_proof_screenshot',
+  'start_remote_view',
+  'stop_remote_view',
+  'press_home',
+  'press_back',
+  'send_text',
+  'click',
+};
+
+/// The screen's `{code}/#` subscription.
+///
+/// QoS 1 (at least once), the contract for every player topic: a command
+/// sent while the link hiccups is redelivered instead of lost.
+///
+/// Retain As Published OFF: the retain flag then means what the one-shot
+/// guard above needs, "a stored copy replayed because we (re)subscribed".
+/// mqtt5_client turns it ON by default, so the broker forwarded LIVE
+/// commands the backend publishes with retain=1 still flagged retained, and
+/// the guard dropped them. Found in the live run on a PC: Reports >
+/// Request screenshot (`capture_proof_screenshot`, published retained) was
+/// ignored as "a retained one-shot command" every time.
+MqttSubscription playerTopicSubscription(String wildcardTopic) =>
+    MqttSubscription(
+        MqttSubscriptionTopic(wildcardTopic),
+        MqttSubscriptionOption()
+          ..maximumQos = MqttQos.atLeastOnce
+          ..retainAsPublished = false);
+
+bool isRetainedOneShot(String payload) {
+  try {
+    final decoded = jsonDecode(payload);
+    if (decoded is! Map) return false;
+    final action = '${decoded['action'] ?? ''}'.toLowerCase();
+    return retainedOneShotActions.contains(action);
+  } catch (_) {
+    return false;
+  }
+}
+
 class MqttClientService {
   late MqttServerClient _client;
+
+  String _session = newStatusSession();
+
+  /// This connection's status session id (sent with every status).
+  String get session => _session;
   final ValueNotifier<String> receivedMessageNotifier =
       ValueNotifier<String>('');
 
   Function(String)? onMessageReceived;
+
+  /// `{code}/remote/v2/command` (payload, retained).
+  void Function(String payload, bool retained)? onRemoteV2Command;
   /// Kiosk campaign messages ({playerCode}/kiosk), kept out of the content
   /// handler above.
   void Function(String)? onKioskMessageReceived;
@@ -263,9 +343,15 @@ class MqttClientService {
       // explains the stuck "Online" + "Sync Issue" combination reported in
       // the CMS.
       _willTopic = '';
+      // Each connection gets its own session id, carried by the Last Will
+      // and by every status this connection sends, so the backend can drop
+      // an older connection's will that lands after a newer "online"
+      // (mqtt-player.handler handlePlayerStatus).
+      _session = newStatusSession();
       if (globleTopic.isNotEmpty) {
         final willPayload = Uint8Buffer();
-        willPayload.addAll(utf8.encode(jsonEncode({'status': 'offline'})));
+        willPayload.addAll(utf8.encode(
+            jsonEncode({'status': 'offline', 'session': _session})));
         connMessage
             .will()
             .withWillTopic('$globleTopic/player_status')
@@ -434,7 +520,9 @@ class MqttClientService {
     // this player was silently never receiving those at all.
     final wildcardTopic = '$topic/#';
     print('MQTT_LOGS:: Subscribing to the topic: $wildcardTopic');
-    _client.subscribe(wildcardTopic, MqttQos.atMostOnce);
+    // QoS 1, Retain As Published off: see [playerTopicSubscription]. Repeats
+    // are harmless (identical content re-sends are skipped).
+    _client.subscribeWithSubscription(playerTopicSubscription(wildcardTopic));
     _debugLog('subscribe($wildcardTopic)');
 
     // NOTE: _client.updates is listened to exactly once, guarded by
@@ -452,6 +540,28 @@ class MqttClientService {
     final payloadBytes = recMess.payload.message;
     if (payloadBytes == null) return;
     final payload = utf8.decode(payloadBytes.toList());
+    final receivedTopic = messages[0].topic ?? '';
+
+    // Remote View v2: signed, encrypted commands have their own handler,
+    // which refuses retained copies itself.
+    if (receivedTopic.endsWith('/remote/v2/command')) {
+      onRemoteV2Command?.call(payload, recMess.header?.retain == true);
+      return;
+    }
+    // Our own remote-view output, echoed back by the {code}/# subscription.
+    if (receivedTopic.endsWith('/remote/v2/events') ||
+        receivedTopic.endsWith('/remote/v2/hello') ||
+        payload.startsWith('{"action":"sealed_v2"')) {
+      return;
+    }
+
+    // A one-shot command the broker kept (retained) and replays on every
+    // reconnect is not a new request: never reboot, play on demand or run a
+    // trigger again because the connection came back.
+    if (recMess.header?.retain == true && isRetainedOneShot(payload)) {
+      _debugLog('ignored a retained one-shot command on ${messages[0].topic}');
+      return;
+    }
 
     // Kiosk campaigns ({playerCode}/kiosk, retained) have their own handler;
     // the content handler doesn't know these actions.
@@ -519,14 +629,35 @@ class MqttClientService {
   // the CMS's retained playback message with our own player_details or log
   // line: a screen that was closed while content was published reopened to
   // nothing, and never acknowledged it. content_synced also asks for QoS 1.
+  /// Connectivity > data saving mode is on (set by the configuration): CMS
+  /// log lines are batched every 15 minutes by [logBatcher].
+  bool Function()? dataSaving;
+
+  late final DataSavingLogBatcher logBatcher = DataSavingLogBatcher(
+    send: (topic, message) => _publishNow(topic, message, MqttQos.atMostOnce, false),
+    holding: () => dataSaving?.call() == true,
+    canSend: () => isConnected,
+  );
+
   void publish(String topic, String message,
       {MqttQos qos = MqttQos.atMostOnce, bool? retain}) {
     retain ??= topic.endsWith('/player_status');
+    if (topic.endsWith('/player_status')) {
+      message = withStatusSession(message, _session);
+    }
     if (topic.isEmpty || topic.trim().isEmpty) {
       print('MQTT_LOGS:: Cannot publish - topic is empty');
       _debugLog('publish($topic): SKIPPED, topic is empty');
       return;
     }
+    if (logBatcher.offer(topic, message)) {
+      _debugLog('publish($topic): log line held for the data saving batch');
+      return;
+    }
+    _publishNow(topic, message, qos, retain);
+  }
+
+  void _publishNow(String topic, String message, MqttQos qos, bool retain) {
     final taggedMessage = _withSenderTag(message);
     if (_client.connectionStatus?.state == MqttConnectionState.connected) {
       // Convert string to Uint8Buffer

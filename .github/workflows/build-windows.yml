@@ -5,6 +5,12 @@ on:
   push:
     branches: [windows]
 
+# Least privilege: checkout and this run's own artifacts (upload/download
+# within the run use the runtime token, not GITHUB_TOKEN scopes). Publishing
+# uses RELEASE_KEY, never the GitHub token.
+permissions:
+  contents: read
+
 jobs:
   # W25: promotion (the actual publish to player-releases, which devices
   # poll and auto-update from) must be gated on the same checks CI runs --
@@ -206,29 +212,37 @@ jobs:
       - name: Build staging installer
         run: iscc windows\installer\setup.iss "/DAppSuffix= (Staging)" /DOutputBaseFilename=SignageX-Player-Setup-Staging
 
+      # Kept briefly: every push to windows uploads ~4 large files, and the
+      # 90-day default filled the organisation's Actions storage quota
+      # (uploads then failed everywhere). Promotion only needs the
+      # production installer and build identity, kept 14 days.
       - name: Upload production build
         uses: actions/upload-artifact@v4
         with:
           name: digital_signage-production
           path: digital_signage-production.zip
+          retention-days: 5
 
       - name: Upload staging build
         uses: actions/upload-artifact@v4
         with:
           name: digital_signage-staging
           path: digital_signage-staging.zip
+          retention-days: 5
 
       - name: Upload production installer
         uses: actions/upload-artifact@v4
         with:
           name: SignageX-Player-Setup
           path: dist\SignageX-Player-Setup.exe
+          retention-days: 14
 
       - name: Upload staging installer
         uses: actions/upload-artifact@v4
         with:
           name: SignageX-Player-Setup-Staging
           path: dist\SignageX-Player-Setup-Staging.exe
+          retention-days: 14
 
       # Records exactly what this artifact was built from, for the identity
       # check `promote` performs below (W25: "the promoted artifact's
@@ -245,6 +259,7 @@ jobs:
         with:
           name: build-identity
           path: identity/
+          retention-days: 14
 
   # W25: the actual promotion to player-releases -- what the in-app update
   # banner and any device polling /latest sees. Split from `package` above

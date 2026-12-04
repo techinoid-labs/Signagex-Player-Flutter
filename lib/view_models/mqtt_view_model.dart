@@ -26,6 +26,11 @@ import 'package:digital_signage/models/ad_proof_of_play_model.dart';
 import 'package:digital_signage/models/compaign_model.dart';
 import 'package:digital_signage/models/intractivity_model.dart';
 import 'package:digital_signage/models/play_list_model.dart';
+import 'package:digital_signage/services/windows_configuration.dart';
+import 'package:digital_signage/services/proof_screenshots.dart';
+import 'package:digital_signage/services/remote_view_v2.dart';
+import 'package:digital_signage/services/windows_remote_input.dart';
+import 'package:digital_signage/utils/configuration_policy.dart' show holdPublishForDownloadPolicy;
 import 'package:digital_signage/utils/cache_path_utils.dart';
 import 'package:digital_signage/utils/connectivity_utils.dart';
 import 'package:digital_signage/utils/debug_log.dart' as debug;
@@ -34,6 +39,7 @@ import 'package:digital_signage/services/diagnostic_upload_service.dart';
 import 'package:digital_signage/services/update_check_service.dart'
     show appBuildId, takePendingUpdateOutcome;
 import 'package:digital_signage/utils/time_range_utils.dart';
+import 'package:digital_signage/utils/test_device_identity.dart';
 import 'package:digital_signage/utils/url_encoding_utils.dart';
 import 'package:digital_signage/utils/globle_variable.dart';
 import 'package:digital_signage/utils/windows_screen_capture.dart'
@@ -97,6 +103,60 @@ enum MqttState {
   // just stop showing content until the next poll comes back paired again.
   playerStopped,
 }
+
+/// What a `paired: true` answer from `player/connection` does.
+///
+/// - Stopped (PLAYER_STOP_REASON_CONTRACT): "there is no separate resume
+///   message... the poll is the entire mechanism", so the screen resumes
+///   from the campaign/playlist it kept, and reporting starts.
+/// - First pairing handshake: drops to noContent and reporting starts.
+/// - Already showing or downloading content: the screen is left alone (a
+///   redundant confirmation must not blank it), but reporting still starts
+///   when it is not running. After an app restart the retained campaign
+///   usually arrives before this answer, and the heartbeat (the 30-second
+///   `online` beat, player_details, resource usage) then never started:
+///   a playing screen sent nothing until the next restart.
+@visibleForTesting
+({bool startReporting, MqttState state}) pairedConfirmationPlan(
+  MqttState current, {
+  required bool reporting,
+  required bool hasCampaign,
+  required bool hasPlaylist,
+}) {
+  if (current == MqttState.playerStopped) {
+    return (
+      startReporting: true,
+      state: hasCampaign
+          ? MqttState.campaignScreen
+          : hasPlaylist
+              ? MqttState.playlistScreen
+              : MqttState.noContent,
+    );
+  }
+  if (current != MqttState.campaignScreen &&
+      current != MqttState.playlistScreen &&
+      current != MqttState.downloading) {
+    return (startReporting: true, state: MqttState.noContent);
+  }
+  return (startReporting: !reporting, state: current);
+}
+
+/// Whether a change in the OS network reading restarts playback from the
+/// stored campaign/playlist.
+///
+/// Before, both losing and getting back the network re-read the stored
+/// content and started it again from the first item, so every network blip
+/// restarted whatever was on screen. A screen already playing its content now
+/// plays on (offline it plays from the device's copies; MQTT reconnects by
+/// itself and anything published meanwhile arrives then). A stopped screen
+/// stays stopped: only the `player/connection` poll resumes it. Every other
+/// state (first start, offline boot, download in progress, no-network page)
+/// is restored as before.
+@visibleForTesting
+bool connectivityChangeRestartsPlayback(MqttState current) =>
+    current != MqttState.campaignScreen &&
+    current != MqttState.playlistScreen &&
+    current != MqttState.playerStopped;
 
 class MqttViewModel extends ChangeNotifier {
   final MqttClientService _mqttClientService;
@@ -256,11 +316,220 @@ class MqttViewModel extends ChangeNotifier {
     unawaited(_restoreContentUpdateInterval());
     unawaited(AdPlayCounter.instance.load());
     _wireAppSdk();
+    _wireConfiguration();
 
     fetchAllInfo();
     _populateAppVersion();
     _initializeBasedOnPlatform();
     _monitorConnectivity();
+  }
+
+  // ---- Player Configuration (Windows) ------------------------------------
+  // WindowsConfiguration applies every Configuration key for real, keeps the
+  // time-based ones in force and answers each revision with
+  // settings_applied. See docs/WINDOWS_CMS_PARITY_DECISIONS.md.
+  WindowsConfiguration get _config => WindowsConfiguration.instance;
+
+  /// A publish held back by the download policy (Connectivity: download
+  /// schedule, Wi-Fi/wired only, data saving). The screen keeps playing what
+  /// it has until downloads are allowed again.
+  Map<String, dynamic>? _deferredContent;
+  static const _deferredContentKey = 'windows_deferred_content';
+
+  void _wireConfiguration() {
+    if (!Platform.isWindows) return;
+    final config = _config;
+    config.event = (message, type) async => _publishConfigLog(message, type);
+    config.report = (ack) async => _publishSettingsAck(ack);
+    config.onDownloadsAllowed = () => unawaited(_releaseDeferredContent());
+    config.onWorkingHoursChanged = (state) {
+      // Closed: a trigger on screen ends with the rest of playback.
+      if (!state.open) interactivity.stopForClosedHours();
+      notifyListeners();
+    };
+    interactivity.closedForHours = () => !config.working;
+    // Connectivity > data saving mode: CMS log lines go out every 15 minutes.
+    _mqttClientService.dataSaving = () => config.dataSaving;
+    final shots = ProofScreenshots.instance
+      ..playerCode = (() => _topic)
+      ..capture = windows_capture.captureWindowsDesktop
+      ..allowed = (() =>
+          storeState == true &&
+          _state != MqttState.playerStopped &&
+          _state != MqttState.pairedScreen);
+    unawaited(shots.start());
+    unawaited(_startRemoteViewV2());
+    deviceInfoMap['capabilities'] = config.capabilities;
+    unawaited(config.start().then((_) async {
+      deviceInfoMap['capabilities'] = config.capabilities;
+      try {
+        final stored = (await SharedPreferences.getInstance())
+            .getString(_deferredContentKey);
+        if (stored != null) {
+          _deferredContent = jsonDecode(stored) as Map<String, dynamic>;
+        }
+      } catch (_) {}
+    }).catchError((Object error) {
+      _debugLog('configuration start failed: $error');
+    }));
+  }
+
+  /// Remote View v2 (CMS Remote View tab). See RemoteViewV2.
+  RemoteViewV2? _remoteV2;
+
+  Future<void> _startRemoteViewV2() async {
+    try {
+      final base = await getApplicationSupportDirectory();
+      final remote = RemoteViewV2(
+        directory: Directory('${base.path}${Platform.pathSeparator}remote-v2'),
+        input: WindowsRemoteInput(_config.device,
+            kioskBack: () =>
+                kioskCovering && KioskCampaignService.instance.requestBack()),
+        protect: dpapiProtect,
+        unprotect: dpapiUnprotect,
+      )
+        ..publish = ((suffix, payload, retained) {
+          if (_topic.isEmpty || !_mqttClientService.isConnected) return;
+          _mqttClientService.publish('$_topic/$suffix', payload,
+              retain: retained);
+        })
+        ..capture = captureRemoteFrame
+        // Paired only: an unpaired screen never announces or obeys.
+        ..allowed = (() => remoteViewAllowedFor(
+              paired: storeState,
+              code: _topic,
+              connected: _mqttClientService.isConnected,
+              stoppedOrPairing: _state == MqttState.playerStopped ||
+                  _state == MqttState.pairedScreen,
+            ))
+        ..onBack = (() => KioskCampaignService.instance.requestBack())
+        ..event = ((message, type) async => _publishConfigLog(message, type));
+      await remote.load();
+      _remoteV2 = remote;
+      _mqttClientService.onRemoteV2Command = (payload, retained) {
+        remote.playerCode = _topic;
+        unawaited(remote.receive(payload, retained: retained));
+      };
+      remote.start();
+      _announceRemoteViewV2();
+    } catch (error) {
+      _debugLog('remote view v2 unavailable: $error');
+    }
+  }
+
+  /// The retained device identity on `{code}/remote/v2/hello`: at pairing
+  /// and with every heartbeat, so a broker restart never loses it.
+  void _announceRemoteViewV2() {
+    final remote = _remoteV2;
+    if (remote == null || _topic.isEmpty) return;
+    remote.playerCode = _topic;
+    remote.announce();
+  }
+
+  double? _reportedLat, _reportedLng;
+
+  /// player_state (mqtt-player.handler handlePlayerState): the device's own
+  /// position, re-sent only when it changes. Only latitude/longitude are read.
+  void _publishPlayerState(double lat, double lng) {
+    if (!Platform.isWindows) return;
+    if (_reportedLat == lat && _reportedLng == lng) return;
+    if (_topic.isEmpty || !_mqttClientService.isConnected) return;
+    if (lat.abs() > 90 || lng.abs() > 180 || (lat == 0 && lng == 0)) return;
+    _reportedLat = lat;
+    _reportedLng = lng;
+    _mqttClientService.publish(
+        _topic,
+        jsonEncode({
+          'action': 'player_state',
+          'sender': 'windows',
+          'latitude': lat,
+          'longitude': lng,
+        }),
+        retain: false);
+  }
+
+  void _publishConfigLog(String message, String type) {
+    _debugLog('configuration: $message');
+    if (_topic.isEmpty || !_mqttClientService.isConnected) return;
+    _mqttClientService.publish(
+        _topic,
+        jsonEncode({
+          'action': 'player_logs',
+          'log': message,
+          'type': type,
+          'date_time': DateTime.now().toIso8601String(),
+        }),
+        retain: false);
+  }
+
+  /// settings_applied (mqtt-player.handler -> recordConfigurationResult):
+  /// QoS 1, never retained. The backend keeps it only for revision >= 1.
+  void _publishSettingsAck(Map<String, dynamic> ack) {
+    if (_topic.isEmpty || !_mqttClientService.isConnected) return;
+    if (((ack['revision'] as num?) ?? 0) < 1) return;
+    _mqttClientService.publishSyncAck(_topic, jsonEncode(ack));
+  }
+
+  /// Applies a settings document and answers it. [onlyIfChanged] keeps the
+  /// 60 s status poll from re-sending an unchanged answer.
+  Future<void> _applyConfiguration(Map<String, dynamic> settings,
+      {String? registrationScope, bool onlyIfChanged = false}) async {
+    final before = jsonEncode(_config.acknowledgement);
+    final ack = await _config.apply(settings,
+        registrationScope: registrationScope);
+    deviceInfoMap['capabilities'] = _config.capabilities;
+    if (!onlyIfChanged || jsonEncode(ack) != before) _publishSettingsAck(ack);
+  }
+
+  /// The CMS player record this pairing belongs to; a new one (re-pairing,
+  /// transfer) restarts the settings revision count.
+  String? _registrationScopeOf(Map<String, dynamic> response) {
+    final data = response['data'];
+    final id = data is Map ? data['id']?.toString() : null;
+    return id == null || id.isEmpty ? null : '$baseurl|$id';
+  }
+
+  Future<void> _applyConnectionSettings(Map<String, dynamic> response,
+      {bool onlyIfChanged = false}) async {
+    if (!Platform.isWindows) return;
+    if (response['paired'] != true || response['settings'] is! Map) return;
+    try {
+      await _applyConfiguration(
+          Map<String, dynamic>.from(response['settings'] as Map),
+          registrationScope: _registrationScopeOf(response),
+          onlyIfChanged: onlyIfChanged);
+    } catch (error) {
+      _debugLog('applying player/connection settings failed: $error');
+    }
+  }
+
+  /// Every file a publish_campaign needs is already in the media cache.
+  Future<bool> _allMediaCached(Map<String, dynamic> jsonObj) async {
+    if (jsonObj['action'] != 'publish_campaign') return false;
+    try {
+      final model = normalizeCampaignResponse(
+          campaignModelFromJson(jsonEncode(jsonObj)), jsonObj);
+      final campaigns = model.data?.playerCampaigns ?? const <Campaign>[];
+      for (final media in _collectCampaignMediaItemsForDownload(campaigns)) {
+        final url = _downloadSourceUrl(media)?.trim() ?? '';
+        if (!url.startsWith('http://') && !url.startsWith('https://')) continue;
+        if (!await File(await _cacheFilePathFor(url)).exists()) return false;
+      }
+      return true;
+    } catch (error) {
+      _debugLog('download policy: could not inspect the publish ($error)');
+      return false;
+    }
+  }
+
+  Future<void> _releaseDeferredContent() async {
+    final deferred = _deferredContent;
+    if (deferred == null) return;
+    if (await _config.downloadBlockReason() != null) return;
+    _deferredContent = null;
+    await (await SharedPreferences.getInstance()).remove(_deferredContentKey);
+    _debugLog('download policy allows downloads again: applying held content');
+    await _applyIncomingMessage(deferred);
   }
 
   /// Kiosk campaigns ({playerCode}/kiosk) own the screen while they show:
@@ -327,6 +596,8 @@ class MqttViewModel extends ChangeNotifier {
     }
   }
 
+  /// Legacy remote view v1 frame (a plain JPEG to {code}/remote). No longer
+  /// called: remote view and the CMS preview use RemoteViewV2's sealed frames.
   Future<void> captureAndSendScreenshot(String topic) async {
     try {
       Uint8List? imageBytes;
@@ -506,6 +777,11 @@ class MqttViewModel extends ChangeNotifier {
           'osNetworkConnectivityStream: hasConnection=$hasConnection '
           'storedJsonObjAction=${storedJsonObj["action"]} currentState=$_state');
 
+      final hasStoredContent = storedJsonObj["action"] == "publish_playlist" ||
+          storedJsonObj["action"] == "publish_campaign";
+      final leaveScreen =
+          hasStoredContent && !connectivityChangeRestartsPlayback(_state);
+
       if (hasConnection) {
         unawaited(retryQueuedAdProofOfPlay());
         print("this is data $storedJsonObj");
@@ -518,6 +794,10 @@ class MqttViewModel extends ChangeNotifier {
           }
           if (globleTopic.isNotEmpty) {
             publishMessage(globleTopic, jsonEncode(deviceInfoMap));
+          }
+          if (leaveScreen) {
+            _debugLog('network back: playback left alone ($_state)');
+            return;
           }
           _playListModel = playListModelFromJson(jsonEncode(storedJsonObj));
           // W14: see the matching comment at the main publish_playlist
@@ -547,6 +827,10 @@ class MqttViewModel extends ChangeNotifier {
           if (globleTopic.isNotEmpty) {
             publishMessage(globleTopic, jsonEncode(deviceInfoMap));
           }
+          if (leaveScreen) {
+            _debugLog('network back: playback left alone ($_state)');
+            return;
+          }
           _campaignModel = normalizeCampaignResponse(
             campaignModelFromJson(jsonEncode(storedJsonObj)),
             storedJsonObj,
@@ -567,6 +851,11 @@ class MqttViewModel extends ChangeNotifier {
           _mqttConnection();
         }
       } else {
+        if (leaveScreen) {
+          _debugLog(
+              'network lost: playing on with the content on the screen ($_state)');
+          return;
+        }
         if (storedJsonObj["action"] == "publish_playlist") {
           _playListModel = playListModelFromJson(jsonEncode(storedJsonObj));
           // W14: see the matching comment at the main publish_playlist
@@ -697,7 +986,8 @@ class MqttViewModel extends ChangeNotifier {
       return 'Error: ${result.stderr}';
     }
 
-    return result.stdout.trim();
+    // A local test build may carry its own identity (never set in release).
+    return selectDeviceIdentity(result.stdout.trim());
   }
 
   Future<void> fetchSystemInfo() async {
@@ -1004,6 +1294,7 @@ $w.Stop()
         devicesinfo["latitude"] = lat;
         devicesinfo["longitude"] = lon;
         _debugLog('windows location: $lat,$lon');
+        _publishPlayerState(lat, lon);
       } else {
         _debugLog('windows location unavailable (exit=$exitCode, '
             'result="$output") -- reporting none');
@@ -1073,6 +1364,11 @@ $w.Stop()
         _debugLog('getSystemDataForWindows: raw WMI JSON: $output');
 
         final Map<String, dynamic> systemInfo = jsonDecode(output);
+        // Same identity as getDeviceID() (a local test build's override).
+        // Release builds leave the WMI value untouched.
+        if (testDeviceIdOverride.trim().isNotEmpty) {
+          systemInfo["DeviceID"] = selectDeviceIdentity('');
+        }
         devicesinfo["sender"] = "windows";
         devicesinfo["time_zone"] = systemInfo["TimeZone"];
         devicesinfo["mac_address"]["platform"] = "Windows";
@@ -1179,6 +1475,8 @@ $w.Stop()
   // Sent every 5 minutes, same interval Android uses.
   Future<void> _sendResourceUsage() async {
     if (globleTopic.isEmpty || !Platform.isWindows) return;
+    // Connectivity -> data saving mode pauses resource-usage reports.
+    if (_config.dataSaving) return;
     try {
       final result = await _getWindowsResourceUsageInfo();
       if (result.exitCode != 0) return;
@@ -2864,6 +3162,9 @@ EOF
       }
 
       globleTopic = _topic;
+      if (response is Map<String, dynamic>) {
+        await _applyConnectionSettings(response);
+      }
 
       // The MQTT socket is normally connected by the backend-reachability
       // listener in _monitorConnectivity(), but that's an independent async
@@ -2886,6 +3187,7 @@ EOF
       }
 
       subsibeMessage(_topic);
+      _announceRemoteViewV2();
       _mqttClientService.publish(
         '$globleTopic/player_status',
         jsonEncode({'status': 'online'}),
@@ -2969,32 +3271,12 @@ EOF
         await prefs.setBool('storeState', true);
         storeState = true;
 
-        if (_state == MqttState.playerStopped) {
-          // PLAYER_STOP_REASON_CONTRACT: "there is no separate resume
-          // message... the poll is the entire mechanism" -- nothing
-          // re-sends the campaign on restore, so falling through to the
-          // generic noContent branch below would leave the screen stuck
-          // there forever (nothing else would ever move it back to
-          // campaignScreen). _campaignModel/_playListModel were never
-          // touched while stopped, so they're exactly what has to bring
-          // the screen back -- resume instantly from that instead.
-          _startPeriodicReporting();
-          if (_campaignModel != null) {
-            _state = MqttState.campaignScreen;
-          } else if (_playListModel != null) {
-            _state = MqttState.playlistScreen;
-          } else {
-            _state = MqttState.noContent;
-          }
-        } else if (_state != MqttState.campaignScreen &&
-            _state != MqttState.playlistScreen &&
-            _state != MqttState.downloading) {
-          // Only the initial pairing handshake should drop to noContent --
-          // once already showing real content, a redundant pairing
-          // confirmation shouldn't blank the screen out from under it.
-          _startPeriodicReporting();
-          _state = MqttState.noContent;
-        }
+        final plan = pairedConfirmationPlan(_state,
+            reporting: _heartbeatTimer != null,
+            hasCampaign: _campaignModel != null,
+            hasPlaylist: _playListModel != null);
+        if (plan.startReporting) _startPeriodicReporting();
+        _state = plan.state;
       } else {
         _state = MqttState.failure;
       }
@@ -3197,6 +3479,9 @@ EOF
         // Attributes are free here -- this response carries the same tags,
         // name and location the restriction rules are evaluated against.
         _captureRestrictionContext(response);
+        // A Configuration save whose MQTT message was missed (offline,
+        // broker restart) is picked up here; an unchanged revision is a no-op.
+        await _applyConnectionSettings(response, onlyIfChanged: true);
 
         if (response["paired"] == false &&
             response["action"] == "action_stop_player") {
@@ -3674,7 +3959,11 @@ EOF
       // fields and no "action" wrapper at all -- apply those instead of
       // dropping the message just because "action" is missing.
       if (_settingsKeys.any((k) => jsonObj[k] != null)) {
-        await _applySettingsMap(jsonObj);
+        if (Platform.isWindows) {
+          await _applyConfiguration(jsonObj, onlyIfChanged: true);
+        } else {
+          await _applySettingsMap(jsonObj);
+        }
         return;
       }
       // Message doesn't have an action field - likely device info or other data
@@ -3691,43 +3980,17 @@ EOF
     final normalizedAction = (jsonObj["action"] ?? "").toString().toLowerCase();
     switch (normalizedAction) {
       case "start_remote_view":
-        _startRemoteView();
-        return;
       case "stop_remote_view":
-        _stopRemoteView();
-        return;
       case "press_home":
-        if (Platform.isWindows) deviceSettings.showDesktopForWindows();
-        return;
       case "press_back":
-        // Over a kiosk campaign, Back goes one screen back in the kiosk.
-        if (kioskCovering && KioskCampaignService.instance.requestBack()) return;
-        if (Platform.isWindows) deviceSettings.restoreWindowsForWindows();
-        return;
       case "send_text":
-        {
-          // W22: previously only wrote the clipboard -- nothing ever
-          // actually typed/pasted it anywhere, so remote text entry never
-          // reached a real input regardless of what had focus.
-          final text = (jsonObj["message"] ?? "").toString();
-          if (text.isNotEmpty) {
-            await Clipboard.setData(ClipboardData(text: text));
-            if (Platform.isWindows) {
-              await deviceSettings.simulatePasteForWindows();
-            }
-          }
-        }
-        return;
       case "click":
-        {
-          if (Platform.isWindows) {
-            final x = (jsonObj["x"] as num?)?.round();
-            final y = (jsonObj["y"] as num?)?.round();
-            if (x != null && y != null) {
-              deviceSettings.simulateClickForWindows(x, y);
-            }
-          }
-        }
+        // Legacy remote view v1: unsigned (anyone on the shared broker could
+        // click or type on this PC) and its frames were plain JPEGs of the
+        // whole desktop. The CMS only uses the signed, sealed v2 session
+        // (RemoteViewV2: click, drag, type, Back incl. kiosk Back, Home),
+        // which also feeds the CMS live preview. Ignored, as on Android.
+        _debugLog('ignored legacy remote v1 $normalizedAction (remote view v2 only)');
         return;
     }
 
@@ -3755,6 +4018,35 @@ EOF
         _debugLog('${jsonObj["action"]} unchanged (re-send): playback continues');
         _sendContentSynced(jsonObj);
         return;
+      }
+    }
+
+    // Connectivity -> download schedule / Wi-Fi or wired only / data saving:
+    // new content is held (the latest publish replaces an older held one)
+    // and the screen keeps playing what it has. It is applied, and only
+    // then acknowledged, once downloads are allowed (the CMS: "until then
+    // the device keeps playing what it already has").
+    if (Platform.isWindows &&
+        (jsonObj["action"] == "publish_playlist" ||
+            jsonObj["action"] == "publish_campaign")) {
+      final blocked = await _config.downloadBlockReason();
+      // Only new downloads wait: a publish whose files are all on disk
+      // already (reordered, removed, re-timed items) applies at once.
+      if (blocked != null &&
+          holdPublishForDownloadPolicy(
+              blockReason: blocked,
+              allMediaCached: await _allMediaCached(jsonObj))) {
+        _deferredContent = jsonObj;
+        await (await SharedPreferences.getInstance())
+            .setString(_deferredContentKey, jsonEncode(jsonObj));
+        _publishConfigLog('New content waits: $blocked', 'info');
+        return;
+      }
+      if (_deferredContent != null) {
+        // This publish is newer than the held one: the held one is obsolete.
+        _deferredContent = null;
+        await (await SharedPreferences.getInstance())
+            .remove(_deferredContentKey);
       }
     }
 
@@ -3820,7 +4112,14 @@ EOF
           await _checkPairingStatus();
         }
       }
-      await _applySettingsMap(jsonObj["settings"] as Map<String, dynamic>?);
+      if (Platform.isWindows) {
+        final settings = jsonObj["settings"];
+        if (settings is Map) {
+          await _applyConfiguration(Map<String, dynamic>.from(settings));
+        }
+      } else {
+        await _applySettingsMap(jsonObj["settings"] as Map<String, dynamic>?);
+      }
       var data = {"success": true};
       publishMessage(globleTopic, jsonEncode(data));
     } else if (jsonObj["action"] == "action_send_logs") {
@@ -3849,6 +4148,15 @@ EOF
       // {code}/attrs (retained) and live changes from the CMS.
       await PlayerAttributes.instance.load();
       PlayerAttributes.instance.applyFromCms(jsonObj["data"]);
+    } else if (jsonObj["action"] == "capture_proof_screenshot") {
+      // Reports: a proof screenshot now (backend screenshot.service).
+      if (Platform.isWindows) {
+        unawaited(ProofScreenshots.instance.takeNow(jsonObj["data"]));
+      }
+    } else if (jsonObj["action"] == "proof_screenshot_schedule") {
+      if (Platform.isWindows) {
+        unawaited(ProofScreenshots.instance.applySchedule(jsonObj["data"]));
+      }
     } else if (jsonObj["action"] == "play_on_demand") {
       _playOnDemand(jsonObj);
     } else if (jsonObj["action"] == "stop_on_demand") {
@@ -4104,8 +4412,12 @@ EOF
       // Unpaired: the old pairing's attribute values and plugins go with it.
       PlayerAttributes.instance.clear();
       await PluginRunner.instance.stopAll();
+      _deferredContent = null;
       SharedPreferences prefs = await SharedPreferences.getInstance();
       prefs.clear();
+      // A new pairing starts a new settings revision count; what the screen
+      // shows now (rotation, volume) stays until new settings arrive.
+      if (Platform.isWindows) await _config.forget();
       await _checkPairingStatus();
       await getStoredState();
     }
@@ -4255,7 +4567,6 @@ EOF
   Timer? _timerOfCampaign;
 
   Timer? _heartbeatTimer;
-  Timer? _screenshotTimer;
   Timer? _resourceUsageTimer;
   final DateTime _appStartTime = DateTime.now();
 
@@ -4265,16 +4576,13 @@ EOF
   // Offline / empty Resource Usage graphs even while content was actively
   // playing. Re-send both on a recurring basis instead.
   //
-  // Remote View: Android only streams screenshots on an explicit
-  // start_remote_view/stop_remote_view command from the backend, but that's
-  // unconfirmed for this platform -- there's no evidence the dashboard
-  // actually sends that command for a "windows" player. Rather than bet
-  // Remote View entirely on an unverified inbound command, always send a
-  // baseline low-rate screenshot (so Remote View has *something* even if
-  // that command never arrives), and speed up to Android's ~2s cadence if
-  // start_remote_view does show up.
+  // No screenshots here. This used to send a JPEG of the whole desktop to
+  // {code}/remote every 15 s, unencrypted, on the shared broker, whatever
+  // window was in front (and under data saving too). The CMS live preview
+  // and Remote View use the signed v2 session (RemoteViewV2), which only
+  // captures while a viewer holds a lease, and seals every frame.
   void _startPeriodicReporting() {
-    _debugLog('_startPeriodicReporting: heartbeat/resource-usage/screenshot timers starting for topic $globleTopic');
+    _debugLog('_startPeriodicReporting: heartbeat/resource-usage timers starting for topic $globleTopic');
     _heartbeatTimer?.cancel();
     _heartbeatTimer = Timer.periodic(const Duration(seconds: 30), (_) async {
       if (globleTopic.isEmpty) return;
@@ -4299,6 +4607,7 @@ EOF
         devicesinfo["last_seen"] = DateTime.now().toIso8601String();
       }
       await fetchNetworkInfo();
+      _announceRemoteViewV2();
       _debugLog('heartbeat: publishing deviceInfoMap: ${jsonEncode(deviceInfoMap)}');
       publishMessage(globleTopic, jsonEncode(deviceInfoMap));
     });
@@ -4307,8 +4616,6 @@ EOF
     _resourceUsageTimer =
         Timer.periodic(const Duration(minutes: 5), (_) => _sendResourceUsage());
     _sendResourceUsage();
-
-    _startBaselineScreenshots();
   }
 
   void _stopPeriodicReporting() {
@@ -4316,41 +4623,6 @@ EOF
     _heartbeatTimer = null;
     _resourceUsageTimer?.cancel();
     _resourceUsageTimer = null;
-    _screenshotTimer?.cancel();
-    _screenshotTimer = null;
-    _remoteViewActive = false;
-  }
-
-  bool _remoteViewActive = false;
-
-  void _startBaselineScreenshots() {
-    _screenshotTimer?.cancel();
-    _screenshotTimer =
-        Timer.periodic(const Duration(seconds: 15), (_) async {
-      if (globleTopic.isEmpty) return;
-      await captureAndSendScreenshot(globleTopic);
-    });
-    if (globleTopic.isNotEmpty) captureAndSendScreenshot(globleTopic);
-  }
-
-  void _startRemoteView() {
-    if (globleTopic.isEmpty) return;
-    _remoteViewActive = true;
-    _screenshotTimer?.cancel();
-    // Matches the working Android player's ~1-2s capture rate while a
-    // Remote View session is actually open on the dashboard.
-    _screenshotTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
-      await captureAndSendScreenshot(globleTopic);
-    });
-    captureAndSendScreenshot(globleTopic);
-  }
-
-  void _stopRemoteView() {
-    _remoteViewActive = false;
-    // Drop back to the baseline rate rather than stopping entirely --
-    // still paired and playing, so Remote View should still show
-    // something if opened again without a fresh start_remote_view.
-    _startBaselineScreenshots();
   }
 
   int get currentIndexOfCapmaign => _currentIndexOfCapmaign;
@@ -5245,9 +5517,12 @@ EOF
         operator == 'is-not-inside' || operator == 'is-not-inside-any';
 
     final coords = _tryParseCoordinates(values);
+    // Player Configuration -> "Player Location Name": a picked place stands
+    // in for the device's own position and location name.
+    final manual = Platform.isWindows ? _config.manualLocation : null;
     if (coords != null) {
-      final lat = devicesinfo['latitude'];
-      final lon = devicesinfo['longitude'];
+      final lat = manual?.lat ?? devicesinfo['latitude'];
+      final lon = manual?.lng ?? devicesinfo['longitude'];
       if (lat is! num || lon is! num || (lat == 0 && lon == 0)) {
         _debugLog('checkRestrictions: location rule needs coordinates this '
             'device has not reported -> pass (not evaluated)');
@@ -5261,12 +5536,13 @@ EOF
       return negated ? !inside : inside;
     }
 
-    if (_deviceLocationName == null) {
+    final locationName = manual?.name ?? _deviceLocationName;
+    if (locationName == null) {
       _debugLog('checkRestrictions: no location assigned to this player '
           '-> pass (not evaluated)');
       return true;
     }
-    final have = _deviceLocationName!.trim().toLowerCase();
+    final have = locationName.trim().toLowerCase();
     final wanted = values
         .map((v) => v.trim().toLowerCase())
         .where((v) => v.isNotEmpty)

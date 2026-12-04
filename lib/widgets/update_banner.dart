@@ -1,14 +1,16 @@
 // Small, unobtrusive "update available" notification -- the VS Code/Cursor
 // style the CMS team asked for: check quietly in the background, surface a
 // corner banner when something newer exists, let a human tap it to install.
-// Never auto-installs on its own; see UpdateCheckService for the actual
-// check/download/install mechanics.
+// With Player Configuration -> "Automatically apply available app updates"
+// on, it installs by itself (see _autoInstall); see UpdateCheckService for
+// the actual check/download/install mechanics.
 import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 
 import 'package:digital_signage/services/update_check_service.dart';
+import 'package:digital_signage/services/windows_configuration.dart';
 
 class UpdateBanner extends StatefulWidget {
   const UpdateBanner({super.key});
@@ -34,15 +36,25 @@ class _UpdateBannerState extends State<UpdateBanner> {
     // before this competes for bandwidth with an update check.
     Timer(const Duration(seconds: 30), _check);
     _pollTimer = Timer.periodic(const Duration(hours: 6), (_) => _check());
+    WindowsConfiguration.instance.addListener(_onConfiguration);
   }
 
   @override
   void dispose() {
     _pollTimer?.cancel();
+    WindowsConfiguration.instance.removeListener(_onConfiguration);
     super.dispose();
   }
 
+  // "Automatically apply available app updates" switched on while an update
+  // is already offered: install it now rather than at the next check.
+  void _onConfiguration() => unawaited(_autoInstall());
+
   Future<void> _check() async {
+    if (_phase == _BannerPhase.available) {
+      await _autoInstall();
+      return;
+    }
     if (_phase != _BannerPhase.hidden) return; // already showing something
     final info = await _service.checkForUpdate();
     if (mounted && info != null) {
@@ -50,6 +62,32 @@ class _UpdateBannerState extends State<UpdateBanner> {
         _available = info;
         _phase = _BannerPhase.available;
       });
+      await _autoInstall();
+    }
+  }
+
+  /// Player Configuration -> "Automatically apply available app updates":
+  /// installs silently with nobody at the screen (the same verified,
+  /// retry-bounded path as a tap). Held while the download policy
+  /// (schedule, Wi-Fi/wired only, data saving) forbids downloads; the next
+  /// check tries again.
+  bool _autoInstalling = false;
+  Future<void> _autoInstall() async {
+    final config = WindowsConfiguration.instance;
+    if (!mounted || _autoInstalling || !config.autoUpdate) return;
+    if (_phase != _BannerPhase.available || _available == null) return;
+    _autoInstalling = true;
+    try {
+      final blocked = await config.downloadBlockReason();
+      if (blocked != null) {
+        await config.event?.call('App update waits: $blocked', 'info');
+        return;
+      }
+      await config.event
+          ?.call('Installing app update ${_available!.version}', 'info');
+      await _install();
+    } finally {
+      _autoInstalling = false;
     }
   }
 

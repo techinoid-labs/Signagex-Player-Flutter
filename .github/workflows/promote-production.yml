@@ -25,6 +25,15 @@ on:
         required: true
         type: string
 
+# The token must be allowed to read ANOTHER run's artifacts (the chosen Build
+# Windows run). Without this the job relied on the repository's default token
+# permissions; once those were restricted, the download failed with "Unable
+# to download artifact(s): Resource not accessible by integration" (run
+# 46643336917). Read-only, and nothing more than this job uses.
+permissions:
+  actions: read
+  contents: read
+
 jobs:
   promote:
     runs-on: ubuntu-latest

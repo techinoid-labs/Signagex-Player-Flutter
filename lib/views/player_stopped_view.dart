@@ -1,3 +1,4 @@
+import 'package:digital_signage/widgets/configured_surface.dart';
 import 'package:flutter/material.dart';
 
 import 'package:provider/provider.dart';
@@ -60,12 +61,16 @@ class PlayerStoppedView extends StatelessWidget {
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Image.asset(
-                "assets/images/Logo.png",
+              ConfiguredPlayerLogo(
+                width: 240,
                 height: 120,
-                width: 120,
-                color: Colors.white,
-                fit: BoxFit.contain,
+                fallback: Image.asset(
+                  "assets/images/Logo.png",
+                  height: 120,
+                  width: 120,
+                  color: Colors.white,
+                  fit: BoxFit.contain,
+                ),
               ),
               const SizedBox(height: 40),
               SimpleText(

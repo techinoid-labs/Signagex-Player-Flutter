@@ -1,3 +1,5 @@
+import 'dart:math';
+
 /// UTC timestamp matching API: `2026-05-22T20:27:05.000Z`
 String formatProofOfPlayPlayedAt([DateTime? dateTime]) {
   final utc = (dateTime ?? DateTime.now()).toUtc();
@@ -9,6 +11,20 @@ String formatProofOfPlayPlayedAt([DateTime? dateTime]) {
   final sec = utc.second.toString().padLeft(2, '0');
   final ms = utc.millisecond.toString().padLeft(3, '0');
   return '$y-$m-${d}T$h:$min:$sec.${ms}Z';
+}
+
+/// A random UUID v4 for `client_event_id`: the backend stores a play once
+/// per id, so a retry of the same play can never count twice.
+String newClientEventId() {
+  final r = Random.secure();
+  final b = List<int>.generate(16, (_) => r.nextInt(256));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  String hex(int from, int to) => b
+      .sublist(from, to)
+      .map((x) => x.toRadixString(16).padLeft(2, '0'))
+      .join();
+  return '${hex(0, 4)}-${hex(4, 6)}-${hex(6, 8)}-${hex(8, 10)}-${hex(10, 16)}';
 }
 
 class AdProofOfPlayRequest {
@@ -30,7 +46,11 @@ class AdProofOfPlayRequest {
   final String playedAt;
   final String? errorMessage;
 
-  const AdProofOfPlayRequest({
+  /// Kept with the play through every retry (record-ad-campaign-proof-of-
+  /// play.dto `client_event_id`).
+  final String clientEventId;
+
+  AdProofOfPlayRequest({
     required this.playerCode,
     required this.adCampaignId,
     required this.campaignId,
@@ -48,7 +68,10 @@ class AdProofOfPlayRequest {
     required this.completionPercent,
     required this.playedAt,
     this.errorMessage,
-  });
+    String? clientEventId,
+  }) : clientEventId = (clientEventId == null || clientEventId.isEmpty)
+            ? newClientEventId()
+            : clientEventId;
 
   Map<String, dynamic> toJson() => {
         'player_code': playerCode,
@@ -68,6 +91,7 @@ class AdProofOfPlayRequest {
         'completion_percent': completionPercent,
         'played_at': playedAt,
         'error_message': errorMessage ?? '',
+        'client_event_id': clientEventId,
       };
 
   // W17: round-trips through the exact same map toJson() already produces,
@@ -94,6 +118,7 @@ class AdProofOfPlayRequest {
       errorMessage: (json['error_message'] as String?)?.isEmpty ?? true
           ? null
           : json['error_message'] as String,
+      clientEventId: json['client_event_id']?.toString(),
     );
   }
 

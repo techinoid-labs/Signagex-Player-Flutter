@@ -3,6 +3,10 @@ on:
   push:
   pull_request:
 
+# Least privilege: the jobs only check out, compile and run tests.
+permissions:
+  contents: read
+
 jobs:
   native-watchdog:
     runs-on: windows-latest
@@ -34,8 +38,11 @@ jobs:
           $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           & $compiler windows/installer/setup.iss "/DSourceDir=$env:GITHUB_WORKSPACE\work\kiosk-tests" /DOutputBaseFilename=Kiosk-Test-Do-Not-Deploy
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Diagnostic log only: a full Actions storage quota must not fail the tests.
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: watchdog-test-log
           path: work/kiosk-tests/watchdog.log*
+          retention-days: 5
