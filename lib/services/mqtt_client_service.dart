@@ -135,6 +135,20 @@ class MqttClientService {
   void _onConnected() {
     print('MQTT_LOGS:: Connected callback fired');
     print('MQTT_LOGS:: Connection state: ${_client.connectionStatus?.state}');
+    _notifyBackOnline();
+  }
+
+  /// Called after every (re)connect. The player announces what it is playing
+  /// only when that changes, so after a reconnect it says it once more: the
+  /// CMS waits for that line before deciding a screen has lost its content.
+  void Function()? onBackOnline;
+
+  void _notifyBackOnline() {
+    try {
+      onBackOnline?.call();
+    } catch (error) {
+      print('MQTT_LOGS:: onBackOnline failed: $error');
+    }
   }
 
   void _onDisconnected() {
@@ -176,6 +190,7 @@ class MqttClientService {
     if (code != null && code.isNotEmpty) {
       _publishOnlineStatus(code);
     }
+    _notifyBackOnline();
   }
 
   // ────────────────────────────────

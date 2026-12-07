@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../utils/debug_log.dart';
 
 /// Bounded durable event spool. Transport uses the existing player_logs protocol.
 class LinuxDiagnostics {
@@ -12,11 +13,31 @@ class LinuxDiagnostics {
   Future<void> _writes = Future.value();
   bool _flushing = false;
   final Map<String, int> _recent = {};
+
+  /// The player's own watchdogs fixing things by themselves: a frozen page
+  /// reloaded, a stalled video re-seeked, the remote-view helper restarted,
+  /// systemd's watchdog restarting the service. None of it is something the
+  /// customer can act on, and on a busy screen it buried the real events on
+  /// the CMS's Device Events page (one Azulle sent 623 "froze; reloading"
+  /// warnings). These lines stay in the local debug log, which support still
+  /// gets through "Request debug log"; they are not sent to the CMS.
+  static final RegExp _watchdog = RegExp(
+      r'^(Screen content (froze|is moving again)'
+      r'|Web page (connection failed; automatic retry active|recovered)'
+      r'|Secure remote-view adapter (stopped|unavailable)'
+      r'|Video position stopped progressing'
+      r'|signagex-player\.service: Main process exited)');
+
+  static bool isWatchdog(String message) => _watchdog.hasMatch(message.trim());
+
   Future<void> record(String message, String type,
       {String? incident,
       StackTrace? stack,
       int? blockedMilliseconds,
       String? identity}) {
+    if (isWatchdog(message)) {
+      return debugLog('watchdog', '[$type] $message').catchError((_) {});
+    }
     final completer = Completer<void>();
     _writes = _writes.catchError((_) {}).then((_) async {
       try {

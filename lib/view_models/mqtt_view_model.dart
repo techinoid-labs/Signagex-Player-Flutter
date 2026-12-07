@@ -128,6 +128,7 @@ class MqttViewModel extends ChangeNotifier {
   Future<void> _startLinuxManagement() async {
     final config = LinuxConfiguration.instance;
     config.event = (message,type) => LinuxDiagnostics.instance.record(message,type);
+    _mqttClientService.onBackOnline = _reannouncePlaying;
     // A rotation that waited for a screen tells the CMS once it is applied.
     config.report = (ack) async {
       if (_topic.isNotEmpty && _mqttClientService.isConnected) _mqttClientService.publishSyncAck(_topic, jsonEncode(ack));
@@ -3934,6 +3935,47 @@ class MqttViewModel extends ChangeNotifier {
   /// outside its schedule (CampaignView skips the restriction check).
   bool isOnDemandNow(String? campaignId) => _onDemand.isFor(campaignId);
 
+  /// What the CMS was last told is playing (see [_announcePlaying]).
+  String? _announcedPlaying;
+
+  /// Tells the CMS what the screen started playing, worded like the Android
+  /// player ("Playing campaign: <name> (<id>)"), and only when it CHANGES.
+  ///
+  /// This used to publish "Current Campaign" on every rotation tick, even
+  /// when the screen had one campaign looping: one Raspberry Pi built up
+  /// 88,000 identical events, which buried everything else on the CMS's
+  /// Device Events page. After a reconnect the same line is sent once more
+  /// ([_reannouncePlaying]); the CMS waits for it to know the screen still
+  /// has its content.
+  void _announcePlaying(String? name, String? id) {
+    final label = (name ?? '').trim();
+    final ref = (id ?? '').trim();
+    final line = ref.isEmpty
+        ? 'Playing campaign: $label'
+        : 'Playing campaign: $label ($ref)';
+    if (line == _announcedPlaying) return;
+    _announcedPlaying = line;
+    _publishPlaying(line);
+  }
+
+  void _reannouncePlaying() {
+    final line = _announcedPlaying;
+    if (line != null) _publishPlaying(line);
+  }
+
+  void _publishPlaying(String line) {
+    if (topic.isEmpty) return;
+    _mqttClientService.publish(
+        topic,
+        jsonEncode({
+          "action": "player_logs",
+          "log": line,
+          "name": "",
+          "type": "info",
+          "date_time": DateTime.now().toIso8601String(),
+        }));
+  }
+
   /// Last now_playing report, re-sent on request_now_playing.
   Map<String, dynamic>? _lastNowPlaying;
 
@@ -4215,6 +4257,8 @@ class MqttViewModel extends ChangeNotifier {
           Timer(const Duration(seconds: 30), _updateIndexForCampain);
       _state = MqttState.noContent;
       _publishNowPlaying(NowPlaying.noContent(DateTime.now()));
+      // Nothing on screen now: the next campaign is news again, even the same one.
+      _announcedPlaying = null;
       notifyListeners();
       return;
     }
@@ -4256,17 +4300,7 @@ class MqttViewModel extends ChangeNotifier {
     );
     // #endregion
 
-    Map<String, dynamic> sendLog = {
-      "action": "player_logs",
-      "log": "Current Campaign",
-      "name": (_currentIndexOfCapmaign < count)
-          ? (playableCampaigns[_currentIndexOfCapmaign].campaignName ?? "")
-          : "",
-      "type": "info",
-      "date_time": DateTime.now().toIso8601String(),
-    };
-
-    _mqttClientService.publish(topic, jsonEncode(sendLog));
+    _announcePlaying(nextCampaign.campaignName, nextCampaign.campaignId);
 
     // Puts the screen back. The ineligible branch above parks the player on
     // MqttState.noContent when every campaign is outside its window, and
@@ -4402,15 +4436,8 @@ class MqttViewModel extends ChangeNotifier {
     print(
         "current playlist ${_playListModel!.data.playlist[_currentIndex].name} ");
 
-    Map<String, dynamic> sendLog = {
-      "action": "player_logs",
-      "log": "Current Playlist",
-      "name": "${_playListModel!.data.playlist[_currentIndex].name}",
-      "type": "info",
-      "date_time": DateTime.now().toIso8601String(),
-    };
-
-    _mqttClientService.publish(topic, jsonEncode(sendLog));
+    final item = _playListModel!.data.playlist[_currentIndex];
+    _announcePlaying(item.name, null);
 
     notifyListeners();
     startPlaylistTimer();
