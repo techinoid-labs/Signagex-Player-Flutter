@@ -250,7 +250,7 @@ class MqttViewModel extends ChangeNotifier {
         _pendingLinuxTriggers = null;
         await (await SharedPreferences.getInstance()).remove('linux_pending_triggers');
       }
-      if (managed && _deferredLinuxContent != null && await config.allowsDownload()) {
+      if (managed && _deferredLinuxContent != null && await config.allowsDownload(checkInterval: false)) {
         final push = _deferredLinuxContent!;
         _deferredLinuxContent = null;
         await _handleIncomingMessage(jsonEncode(push));
@@ -3397,7 +3397,11 @@ class MqttViewModel extends ChangeNotifier {
         }
       }
       final config = LinuxConfiguration.instance;
-      if (!await config.allowsDownload()) {
+      // A publish from the CMS is someone asking for this content now: only
+      // data saving, the download schedule and the network rule hold it (as on
+      // Android). The update interval is not a cool-down between publishes; it
+      // held a second publish for up to an hour and the CMS showed Sync Issue.
+      if (!await config.allowsDownload(checkInterval: false)) {
         _deferredLinuxContent = Map<String,dynamic>.from(jsonObj);
         await (await SharedPreferences.getInstance()).setString('linux_deferred_content', jsonEncode(jsonObj));
         await config.event?.call('Content update waiting for download policy', 'info');
