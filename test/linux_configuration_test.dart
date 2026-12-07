@@ -99,6 +99,13 @@ void main() {
     await config.apply({'configuration_revision':1,'content_update_interval':{'data_saving_mode':true,'schedule':[]}});
     expect(await config.allowsDownload(),isFalse);
   });
+  test('the update interval spaces periodic downloads but never holds a publish from the CMS', () async {
+    await config.apply({'configuration_revision':1,'content_update_interval':{'interval':'3600','data_saving_mode':false,'schedule':[]}});
+    config.markContentUpdate();
+    expect(await config.allowsDownload(),isFalse);
+    // Publishes (and a held one being applied) are checked without the interval.
+    expect(await config.allowsDownload(checkInterval:false),isTrue);
+  });
   test('restriction uses route device type, not interface presence', () async {
     await config.apply({'configuration_revision':1,'content_update_interval':{'download_restrictions':'wifi','interval':'realtime'}});
     expect(await config.allowsDownload(),isFalse);
