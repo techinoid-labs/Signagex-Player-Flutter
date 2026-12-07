@@ -3340,10 +3340,13 @@ class MqttViewModel extends ChangeNotifier {
 
   /// Tells the CMS a push has been applied, or why it could not be.
   /// [push] needs only its "action" and, when the CMS sent one, "sync_id".
-  void _sendContentSynced(Map push, {String? error}) {
+  /// [held]: received, applied once data saving, the download schedule or
+  /// the network rule allows. The CMS shows Syncing (not Sync Issue) until the
+  /// "ok" sent when it is applied.
+  void _sendContentSynced(Map push, {String? error, bool held = false}) {
     final ack = <String, dynamic>{
       "action": "content_synced",
-      "status": error == null ? "ok" : "error",
+      "status": error != null ? "error" : held ? "held" : "ok",
       "received_action": push["action"],
       if (push["sync_id"] != null) "sync_id": push["sync_id"],
       if (error != null)
@@ -3405,6 +3408,7 @@ class MqttViewModel extends ChangeNotifier {
         _deferredLinuxContent = Map<String,dynamic>.from(jsonObj);
         await (await SharedPreferences.getInstance()).setString('linux_deferred_content', jsonEncode(jsonObj));
         await config.event?.call('Content update waiting for download policy', 'info');
+        _sendContentSynced(jsonObj, held: true);
         return;
       }
       config.markContentUpdate();
