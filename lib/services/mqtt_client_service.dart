@@ -12,6 +12,7 @@ import 'package:mqtt5_client/mqtt5_server_client.dart';
 import 'package:typed_data/typed_data.dart';
 
 import 'package:digital_signage/utils/globle_variable.dart';
+import 'data_saving_log_batcher.dart';
 
 const String mqttBroker = 'api.signagex.ai';
 const int mqttPort = 443;
@@ -507,12 +508,37 @@ class MqttClientService {
   // content_synced overrides both: QoS 1, and never retained, because a
   // retained message on <player_code> would replace the CMS's retained
   // playback message and the screen would reconnect to nothing.
+  /// Connectivity > data saving mode is on (set from the CMS configuration):
+  /// CMS log lines are batched every 15 minutes by [logBatcher], as on
+  /// Android and Windows.
+  bool Function()? dataSaving;
+
+  late final DataSavingLogBatcher logBatcher = DataSavingLogBatcher(
+    send: (topic, message) =>
+        _publishNow(topic, message, MqttQos.atMostOnce, false),
+    holding: () => dataSaving?.call() == true,
+    canSend: () => isConnected,
+  );
+
   void publish(String topic, String message,
       {MqttQos qos = MqttQos.atMostOnce, bool retain = true}) {
     if (topic.isEmpty || topic.trim().isEmpty) {
       print('MQTT_LOGS:: Cannot publish - topic is empty');
       return;
     }
+    if (logBatcher.offer(topic, message)) return;
+    _publishNow(topic, message, qos, retain);
+  }
+
+  /// Sent now even in data saving mode. Only for the one log line the CMS
+  /// needs promptly: what the screen is playing, which it waits for after a
+  /// reconnect before deciding the screen lost its content.
+  void publishUnbatched(String topic, String message) {
+    if (topic.trim().isEmpty) return;
+    _publishNow(topic, message, MqttQos.atMostOnce, false);
+  }
+
+  void _publishNow(String topic, String message, MqttQos qos, bool retain) {
     if (_client.connectionStatus?.state == MqttConnectionState.connected) {
       // Convert string to Uint8Buffer
       final Uint8Buffer buffer = Uint8Buffer();
