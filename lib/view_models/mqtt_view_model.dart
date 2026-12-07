@@ -103,6 +103,23 @@ void _mqttAgentDebugLog(
 // #endregion
 
 
+/// Whether a change in the OS network reading restarts playback from the
+/// stored campaign/playlist (same rule as the Windows player).
+///
+/// Before, both losing and getting back the network re-read the stored
+/// content and started it again from the first item, so every network blip
+/// restarted whatever was on screen. A screen already playing its content now
+/// plays on (offline it plays from the device's copies; MQTT reconnects by
+/// itself and anything published meanwhile arrives then). A stopped screen
+/// stays stopped: only the `player/connection` poll resumes it. Every other
+/// state (first start, offline boot, download in progress, no-network page)
+/// is restored as before.
+@visibleForTesting
+bool connectivityChangeRestartsPlayback(MqttState current) =>
+    current != MqttState.campaignScreen &&
+    current != MqttState.playlistScreen &&
+    current != MqttState.playerStopped;
+
 class MqttViewModel extends ChangeNotifier {
   // Release builds have no console -- print() output goes nowhere visible on
   // Linux just as on Windows -- so diagnostics go to a file next to the
@@ -128,6 +145,9 @@ class MqttViewModel extends ChangeNotifier {
   Future<void> _startLinuxManagement() async {
     final config = LinuxConfiguration.instance;
     config.event = (message,type) => LinuxDiagnostics.instance.record(message,type);
+    _mqttClientService.onBackOnline = _reannouncePlaying;
+    _mqttClientService.dataSaving = () =>
+        (config.values['content_update_interval'] as Map?)?['data_saving_mode'] == true;
     // A rotation that waited for a screen tells the CMS once it is applied.
     config.report = (ack) async {
       if (_topic.isNotEmpty && _mqttClientService.isConnected) _mqttClientService.publishSyncAck(_topic, jsonEncode(ack));
@@ -762,6 +782,11 @@ class MqttViewModel extends ChangeNotifier {
   }
 
   Future<void> _handleConnectivityChange(bool hasConnection) async {
+    final hasStoredContent = storedJsonObj["action"] == "publish_playlist" ||
+        storedJsonObj["action"] == "publish_campaign";
+    final leaveScreen =
+        hasStoredContent && !connectivityChangeRestartsPlayback(_state);
+
     if (hasConnection) {
       // Ad proof of play that failed while offline goes now.
       unawaited(retryQueuedAdProofOfPlay());
@@ -775,6 +800,10 @@ class MqttViewModel extends ChangeNotifier {
         }
         if (globleTopic.isNotEmpty) {
           publishMessage(globleTopic, jsonEncode(deviceInfoMap));
+        }
+        if (leaveScreen) {
+          _debugLog('network back: playback left alone ($_state)');
+          return;
         }
         _playListModel = playListModelFromJson(jsonEncode(storedJsonObj));
 
@@ -794,6 +823,10 @@ class MqttViewModel extends ChangeNotifier {
         }
         if (globleTopic.isNotEmpty) {
           publishMessage(globleTopic, jsonEncode(deviceInfoMap));
+        }
+        if (leaveScreen) {
+          _debugLog('network back: playback left alone ($_state)');
+          return;
         }
         _campaignModel = normalizeCampaignResponse(
           campaignModelFromJson(jsonEncode(storedJsonObj)),
@@ -822,6 +855,11 @@ class MqttViewModel extends ChangeNotifier {
         await _mqttConnection();
       }
     } else {
+      if (leaveScreen) {
+        _debugLog(
+            'network lost: playing on with the content on the screen ($_state)');
+        return;
+      }
       if (storedJsonObj["action"] == "publish_playlist") {
         _playListModel = playListModelFromJson(jsonEncode(storedJsonObj));
         print(_mediaList);
@@ -2005,7 +2043,11 @@ class MqttViewModel extends ChangeNotifier {
 
             Map<String, dynamic> errorLog = {
               "action": "player_logs",
-              "log": "Download Playlist",
+              // What failed and what happens next, readable in the CMS events
+              // tab (same wording as Windows). It said only "Download Playlist".
+              "log": "A file in playlist \"${playlist.name}\" could not be "
+                  "downloaded: ${_readableFileName(mediaUrl)}. The screen tries "
+                  "again at the next update.",
               "name":
                   "Player ${deviceInfo?["hardware_details"]["model"] ?? ""}",
               "type": "error",
@@ -2284,7 +2326,10 @@ class MqttViewModel extends ChangeNotifier {
             'download failed: ${Uri.tryParse(originalUrl)?.pathSegments.lastOrNull ?? originalUrl} ($error)');
         Map<String, dynamic> sendLog = {
           "action": "player_logs",
-          "log": "Download Campaign",
+          // It said only "Download Campaign" (same wording as Windows).
+          "log": "A file could not be downloaded: ${_readableFileName(originalUrl)}. "
+              "The screen plays it from the network meanwhile and tries the "
+              "download again at the next update.",
           "name": "Player ${deviceInfo?["hardware_details"]["model"] ?? ""}",
           "type": "error",
           "date_time": DateTime.now().toIso8601String(),
@@ -3934,6 +3979,58 @@ class MqttViewModel extends ChangeNotifier {
   /// outside its schedule (CampaignView skips the restriction check).
   bool isOnDemandNow(String? campaignId) => _onDemand.isFor(campaignId);
 
+  /// A media file's name for a log line people read: the last part of its
+  /// URL, decoded, without the id prefixes storage adds (as on Windows).
+  static String _readableFileName(String url) {
+    final last = Uri.tryParse(url)?.pathSegments.lastOrNull ?? url;
+    final decoded = Uri.decodeComponent(last);
+    final cleaned = decoded.replaceFirst(
+        RegExp(r'^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}-?)+'), '');
+    return cleaned.trim().isEmpty ? 'a media file' : '"${cleaned.trim()}"';
+  }
+
+  /// What the CMS was last told is playing (see [_announcePlaying]).
+  String? _announcedPlaying;
+
+  /// Tells the CMS what the screen started playing, worded like the Android
+  /// player ("Playing campaign: <name> (<id>)"), and only when it CHANGES.
+  ///
+  /// This used to publish "Current Campaign" on every rotation tick, even
+  /// when the screen had one campaign looping: one Raspberry Pi built up
+  /// 88,000 identical events, which buried everything else on the CMS's
+  /// Device Events page. After a reconnect the same line is sent once more
+  /// ([_reannouncePlaying]); the CMS waits for it to know the screen still
+  /// has its content.
+  void _announcePlaying(String? name, String? id) {
+    final label = (name ?? '').trim();
+    final ref = (id ?? '').trim();
+    final line = ref.isEmpty
+        ? 'Playing campaign: $label'
+        : 'Playing campaign: $label ($ref)';
+    if (line == _announcedPlaying) return;
+    _announcedPlaying = line;
+    _publishPlaying(line);
+  }
+
+  void _reannouncePlaying() {
+    final line = _announcedPlaying;
+    if (line != null) _publishPlaying(line);
+  }
+
+  void _publishPlaying(String line) {
+    if (topic.isEmpty) return;
+    // Not held by data saving: the CMS waits for this line after a reconnect.
+    _mqttClientService.publishUnbatched(
+        topic,
+        jsonEncode({
+          "action": "player_logs",
+          "log": line,
+          "name": "",
+          "type": "info",
+          "date_time": DateTime.now().toIso8601String(),
+        }));
+  }
+
   /// Last now_playing report, re-sent on request_now_playing.
   Map<String, dynamic>? _lastNowPlaying;
 
@@ -4215,6 +4312,8 @@ class MqttViewModel extends ChangeNotifier {
           Timer(const Duration(seconds: 30), _updateIndexForCampain);
       _state = MqttState.noContent;
       _publishNowPlaying(NowPlaying.noContent(DateTime.now()));
+      // Nothing on screen now: the next campaign is news again, even the same one.
+      _announcedPlaying = null;
       notifyListeners();
       return;
     }
@@ -4256,17 +4355,7 @@ class MqttViewModel extends ChangeNotifier {
     );
     // #endregion
 
-    Map<String, dynamic> sendLog = {
-      "action": "player_logs",
-      "log": "Current Campaign",
-      "name": (_currentIndexOfCapmaign < count)
-          ? (playableCampaigns[_currentIndexOfCapmaign].campaignName ?? "")
-          : "",
-      "type": "info",
-      "date_time": DateTime.now().toIso8601String(),
-    };
-
-    _mqttClientService.publish(topic, jsonEncode(sendLog));
+    _announcePlaying(nextCampaign.campaignName, nextCampaign.campaignId);
 
     // Puts the screen back. The ineligible branch above parks the player on
     // MqttState.noContent when every campaign is outside its window, and
@@ -4402,15 +4491,8 @@ class MqttViewModel extends ChangeNotifier {
     print(
         "current playlist ${_playListModel!.data.playlist[_currentIndex].name} ");
 
-    Map<String, dynamic> sendLog = {
-      "action": "player_logs",
-      "log": "Current Playlist",
-      "name": "${_playListModel!.data.playlist[_currentIndex].name}",
-      "type": "info",
-      "date_time": DateTime.now().toIso8601String(),
-    };
-
-    _mqttClientService.publish(topic, jsonEncode(sendLog));
+    final item = _playListModel!.data.playlist[_currentIndex];
+    _announcePlaying(item.name, null);
 
     notifyListeners();
     startPlaylistTimer();
