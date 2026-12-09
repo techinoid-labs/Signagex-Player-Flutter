@@ -55,6 +55,7 @@ import '../services/on_demand_state.dart';
 import '../services/player_attributes.dart';
 import '../services/app_sdk.dart';
 import '../services/plugins.dart';
+import '../utils/content_sync_ack.dart';
 import '../utils/ad_frequency.dart';
 import '../utils/restriction_rules.dart';
 import '../services/mqtt_client_service.dart';
@@ -307,6 +308,7 @@ class MqttViewModel extends ChangeNotifier {
     _debugLog('=== MqttViewModel constructed (app launched) ===');
     _mqttClientService.receivedMessageNotifier.addListener(_updateMessage);
     _mqttClientService.onMessageReceived = _handleIncomingMessage;
+    _mqttClientService.onBackOnline = _reannouncePlaying;
     _wireKioskCampaigns();
     // Content proof of play (content reports): queued plays go out every
     // 5 minutes and on every reconnect, under this screen's player code.
@@ -3921,15 +3923,10 @@ EOF
 
   /// Tells the CMS a push has been applied, or why it could not be.
   /// [push] needs only its "action" and, when the CMS sent one, "sync_id".
-  void _sendContentSynced(Map<String, dynamic> push, {String? error}) {
-    final ack = <String, dynamic>{
-      "action": "content_synced",
-      "status": error == null ? "ok" : "error",
-      "received_action": push["action"],
-      if (push["sync_id"] != null) "sync_id": push["sync_id"],
-      if (error != null)
-        "error": error.length > 500 ? error.substring(0, 500) : error,
-    };
+  /// [held]: waiting for the Connectivity download rules (contentSyncedAck).
+  void _sendContentSynced(Map<String, dynamic> push,
+      {String? error, bool held = false}) {
+    final ack = contentSyncedAck(push, error: error, held: held);
     _debugLog('content_synced: ${jsonEncode(ack)}');
     _mqttClientService.publishSyncAck(topic, jsonEncode(ack));
   }
@@ -4040,6 +4037,9 @@ EOF
         await (await SharedPreferences.getInstance())
             .setString(_deferredContentKey, jsonEncode(jsonObj));
         _publishConfigLog('New content waits: $blocked', 'info');
+        // Received and waiting: the CMS shows Syncing, not Sync Issue. "ok"
+        // follows when _releaseDeferredContent applies it.
+        _sendContentSynced(jsonObj, held: true);
         return;
       }
       if (_deferredContent != null) {
@@ -4450,6 +4450,42 @@ EOF
   /// Last now_playing report, re-sent on request_now_playing.
   Map<String, dynamic>? _lastNowPlaying;
 
+  /// What the CMS was last told is playing (see [_announcePlaying]).
+  String? _announcedPlaying;
+
+  /// Tells the CMS what the screen started playing, worded like the Android
+  /// and Linux players ("Playing campaign: <name> (<id>)"), and only when it
+  /// CHANGES. It used to send "Current Campaign" on every rotation tick, even
+  /// with one campaign looping, which buried everything else on the CMS's
+  /// Device Events page. After a reconnect the same line goes once more
+  /// ([_reannouncePlaying]); the CMS waits for it to know the screen still
+  /// has its content. The Playing Loop follows now_playing, not this line.
+  void _announcePlaying(String? name, String? id) {
+    final line = playingCampaignLine(name, id);
+    if (line == _announcedPlaying) return;
+    _announcedPlaying = line;
+    _publishPlaying(line);
+  }
+
+  void _reannouncePlaying() {
+    final line = _announcedPlaying;
+    if (line != null) _publishPlaying(line);
+  }
+
+  void _publishPlaying(String line) {
+    if (topic.isEmpty) return;
+    // Not held by data saving: the CMS waits for this line after a reconnect.
+    _mqttClientService.publishUnbatched(
+        topic,
+        jsonEncode({
+          "action": "player_logs",
+          "log": line,
+          "name": "",
+          "type": "info",
+          "date_time": DateTime.now().toIso8601String(),
+        }));
+  }
+
   /// CMS "Play on demand": the item named by data.campaign_id plays now
   /// (mode play) or at the next content boundary (queue / playqueue), for
   /// data.repeat loops (0 = until stopped or midnight). Same as Linux/Android.
@@ -4849,6 +4885,8 @@ EOF
           Timer(const Duration(seconds: 30), _updateIndexForCampain);
       _state = MqttState.noContent;
       _publishNowPlaying(NowPlaying.noContent(DateTime.now()));
+      // Nothing on screen now: the next campaign is news again, even the same one.
+      _announcedPlaying = null;
       notifyListeners();
       return;
     }
@@ -4895,16 +4933,7 @@ EOF
         ? (playableCampaigns[_currentIndexOfCapmaign].campaignName ?? "")
         : "";
 
-    Map<String, dynamic> sendLog = {
-      "action": "player_logs",
-      "log": "Current Campaign",
-      "name": currentCampaignName,
-      "type": "info",
-      "date_time": DateTime.now().toIso8601String(),
-      "is_composition": nextCampaign.isCompositionLayout,
-    };
-
-    _mqttClientService.publish(topic, jsonEncode(sendLog));
+    _announcePlaying(nextCampaign.campaignName, nextCampaign.campaignId);
 
     // publishLogsForCampaign was written for exactly this ("Playing Loop"
     // representation) but was never actually called -- compositions were
@@ -5092,15 +5121,7 @@ EOF
     print(
         "current playlist ${_playListModel!.data.playlist[_currentIndex].name} ");
 
-    Map<String, dynamic> sendLog = {
-      "action": "player_logs",
-      "log": "Current Playlist",
-      "name": "${_playListModel!.data.playlist[_currentIndex].name}",
-      "type": "info",
-      "date_time": DateTime.now().toIso8601String(),
-    };
-
-    _mqttClientService.publish(topic, jsonEncode(sendLog));
+    _announcePlaying(_playListModel!.data.playlist[_currentIndex].name, null);
 
     notifyListeners();
     _timer?.cancel();
