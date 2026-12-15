@@ -33,7 +33,35 @@ class PlayerAttributes {
 
   static final keyPattern = RegExp(r'^[a-z][a-z0-9_]{0,63}$');
   static const maxKeys = 100;
-  static const maxText = 500;
+
+  /// Longest text value kept on the screen. The contract's 500 characters is
+  /// far too small for a widget feed such as `lumapps_posts` (~50 posts as
+  /// JSON, about 120 KB), so values are kept whole up to this size here and
+  /// clipped to [maxReportedText] only when reported upstream.
+  static const maxText = 512 * 1024;
+
+  /// Text length reported upstream in `player_attributes` (the backend keeps
+  /// at most 500 characters per value, docs/PLAYER_PLUGIN_CONTRACT.md).
+  static const maxReportedText = 500;
+
+  /// All text kept, in characters: beyond this the oldest values go first.
+  static const maxTotalText = 8 * 1024 * 1024;
+
+  /// Transport keys (`<name>_part_<n>`, `<name>_manifest`) a plugin writes to
+  /// move a long value in 500 character pieces. They have their own cap, so a
+  /// feed of 240 parts never pushes real attributes out of the 100.
+  static final transportPattern = RegExp(r'_part_\d+$|_manifest$');
+  static const maxTransportKeys = 2000;
+
+  static bool isTransport(String key) => transportPattern.hasMatch(key);
+
+  /// What to report upstream: text clipped to [maxReportedText].
+  static Map<String, Object> reportable(Map<String, Object> values) => {
+        for (final e in values.entries)
+          e.key: e.value is String && (e.value as String).length > maxReportedText
+              ? (e.value as String).substring(0, maxReportedText)
+              : e.value
+      };
 
   final Map<String, AttrValue> values = {};
   Directory? _dir;
@@ -126,10 +154,34 @@ class PlayerAttributes {
       : a;
 
   void _enforceCap() {
-    if (values.length <= maxKeys) return;
-    final keys = values.keys.toList()
-      ..sort((a, b) => values[a]!.updatedAt.compareTo(values[b]!.updatedAt));
-    for (final k in keys.take(values.length - maxKeys)) {
+    // Oldest first; equal times (one setAttributes call) keep insertion order.
+    var i = 0;
+    final order = <String, int>{for (final k in values.keys) k: i++};
+    final byAge = values.keys.toList()
+      ..sort((a, b) {
+        final c = values[a]!.updatedAt.compareTo(values[b]!.updatedAt);
+        return c != 0 ? c : order[a]!.compareTo(order[b]!);
+      });
+    void trim(bool transport, int cap) {
+      final keys = byAge.where((k) => isTransport(k) == transport).toList();
+      if (keys.length <= cap) return;
+      for (final k in keys.take(keys.length - cap)) {
+        values.remove(k);
+        byAge.remove(k);
+      }
+    }
+
+    trim(false, maxKeys);
+    trim(true, maxTransportKeys);
+    int size(String k) {
+      final v = values[k]?.value;
+      return v is String ? v.length : 0;
+    }
+
+    var total = byAge.fold<int>(0, (sum, k) => sum + size(k));
+    while (total > maxTotalText && byAge.isNotEmpty) {
+      final k = byAge.removeAt(0);
+      total -= size(k);
       values.remove(k);
     }
   }
