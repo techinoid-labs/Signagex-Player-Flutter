@@ -61,14 +61,18 @@ class _PluginViewState extends State<_PluginView> {
       onLoadEnd: (_, __) => LinuxPlugins.instance.pageLoaded(widget.spec.instanceId),
     ));
     // An uploaded plugin app talks to the player through the app SDK.
+    // Health retries load the page again through _reload.
     LinuxPlugins.instance.attachView(widget.spec.instanceId, (js) {
       if (!_controller.value) return;
       unawaited(_controller.evaluateJavascript(js).then((_) {}, onError: (_) {}));
+    }, reload: () {
+      if (mounted) unawaited(_reload());
     });
     unawaited(_open());
   }
 
   Future<void> _open() async {
+    LinuxPlugins.instance.viewOpened(widget.spec);
     try {
       await _controller.initialize(LinuxPlugins.wrapperUrl(widget.spec.url));
     } catch (_) {}
@@ -86,6 +90,7 @@ class _PluginViewState extends State<_PluginView> {
   }
 
   Future<void> _reload() async {
+    LinuxPlugins.instance.viewOpened(widget.spec);
     try {
       await _controller.ready;
       await _controller.loadUrl(LinuxPlugins.wrapperUrl(widget.spec.url));
