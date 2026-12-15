@@ -123,6 +123,7 @@ install -m 644 linux/packaging/51-signagex-network.rules "$ROOT/usr/share/polkit
 install -m 755 linux/packaging/maintenance-helper "$ROOT/usr/lib/signagex-player/maintenance-helper"
 install -m 755 linux/packaging/maintenance-console "$ROOT/usr/bin/signagex-maintenance"
 install -m 755 linux/packaging/cursor-manager "$ROOT/usr/lib/signagex-player/cursor-manager"
+install -m 755 linux/packaging/retire-capmetro-lumapps "$ROOT/usr/lib/signagex-player/retire-capmetro-lumapps"
 mkdir -p "$ROOT/usr/lib/systemd/user/signagex-player.service.d"
 install -m 644 linux/packaging/signagex-cursor.service "$ROOT/usr/lib/systemd/user/signagex-cursor.service"
 printf '[Unit]\nWants=signagex-cursor.service\n' > "$ROOT/usr/lib/systemd/user/signagex-player.service.d/cursor.conf"
@@ -185,6 +186,9 @@ if command -v systemctl >/dev/null; then
   systemctl daemon-reload 2>/dev/null || true
   systemctl enable signagex-update-recover.service 2>/dev/null || true
 fi
+# The hand-installed CapMetro LumApps helper is replaced by the server-side
+# lumapps plugin: remove it and its credentials. Never fails the install.
+/usr/lib/signagex-player/retire-capmetro-lumapps || true
 # Refresh the caches the shell reads, so the icon and launcher entry appear
 # without a logout.
 if [ -x "$(command -v gtk-update-icon-cache)" ]; then
