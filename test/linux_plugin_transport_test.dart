@@ -35,7 +35,7 @@ String lumappsPosts() {
       {
         'id': 'post-$i',
         'headline': 'Service update $i: route changes  this weekend – café “Plaza” 🚌',
-        'excerpt': List.filled(18, 'Riders should expect detours near downtown stations. ').join(),
+        'excerpt': List.filled(40, 'Riders should expect detours near downtown stations. ').join(),
         'image': 'https://cdn.lumapps.example/images/$i.jpg?width=1920&sig=abc%2Fdef',
         'start': '2026-12-${(i % 28 + 1).toString().padLeft(2, '0')}T08:00:00Z',
         'end': '2027-01-15T08:00:00Z',
