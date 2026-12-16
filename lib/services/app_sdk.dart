@@ -361,7 +361,7 @@ class AppSdkController {
   /// merged per instance for 5 seconds, kept while offline.
   void reportAttributes(String instanceId, Map<String, Object> accepted) {
     if (accepted.isEmpty) return;
-    (_pendingAttributes[instanceId] ??= {}).addAll(accepted);
+    (_pendingAttributes[instanceId] ??= {}).addAll(PlayerAttributes.reportable(accepted));
     _attributeTimer ??= Timer(const Duration(seconds: 5), () {
       _attributeTimer = null;
       flush();

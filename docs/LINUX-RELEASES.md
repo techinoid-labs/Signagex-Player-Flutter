@@ -22,6 +22,25 @@ pairing or content screen must not hold a core (`top -H`: the main thread well
 under 10 %). Before v58 the GTK loop spun at 100 % of one core because Chromium's
 GLib work source was attached but never run; CEF now runs the loop itself.
 
+## Next release (feat/lumapps-no-ssh): CapMetro LumApps helper retired
+
+- The package's postinst runs `/usr/lib/signagex-player/retire-capmetro-lumapps`:
+  it disables and removes `capmetro-lumapps-local.service`, deletes
+  `/opt/capmetro-lumapps` and shreds `/etc/capmetro-lumapps` (LumApps
+  credentials). Idempotent, never fails the install, logs one line.
+- **Ship this release to CapMetro screens only AFTER they are switched to the
+  server-side LumApps plugin** (the `lumapps` catalogue plugin assigned in the
+  CMS and posts showing on screen). Installed earlier, a screen loses its
+  LumApps news until the plugin is assigned.
+- Player attribute text values now hold up to 512 KB locally (was 500
+  characters), and plugin page messages are chunked, so `lumapps_posts` with
+  ~50 posts reaches the TimePoint widget whole. Values reported upstream are
+  still clipped to the contract's 500 characters.
+- A plugin page that does not report within 90 s and answers with an HTTP
+  error or no connection is logged to Device Events ("Plugin <name> could not
+  load (403). It will retry.") at most once per error per hour, and reloaded
+  with backoff (1 min doubling to 30 min).
+
 ## v92 — 2026-11-13 — production (amd64)
 
 - Source: `97167bf19bf938b1c9d90354f9afc41996cdf9db`, branch `linux`.

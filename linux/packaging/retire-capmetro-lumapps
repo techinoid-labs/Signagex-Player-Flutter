@@ -1,0 +1,41 @@
+#!/bin/sh
+# Removes the hand-installed CapMetro LumApps helper (capmetro-lumapps-local),
+# which the server-side "lumapps" player plugin replaces. Run by the package's
+# postinst, so an OTA update cleans every screen without SSH.
+#
+# Idempotent, never fails, never waits long: the updater's health check starts
+# only after apt-get returns, so this must not hold up or break the install.
+# /etc/capmetro-lumapps holds LumApps API credentials, so its files are
+# shredded before the directory goes.
+#
+# SIGNAGEX_ROOT prefixes every path (tests only; empty on a real system).
+
+ROOT="${SIGNAGEX_ROOT:-}"
+UNIT=capmetro-lumapps-local.service
+UNIT_FILE="$ROOT/etc/systemd/system/$UNIT"
+WANTS_LINK="$ROOT/etc/systemd/system/multi-user.target.wants/$UNIT"
+APP_DIR="$ROOT/opt/capmetro-lumapps"
+SECRETS_DIR="$ROOT/etc/capmetro-lumapps"
+
+[ -e "$UNIT_FILE" ] || [ -L "$WANTS_LINK" ] || [ -e "$APP_DIR" ] || [ -e "$SECRETS_DIR" ] || exit 0
+
+limit() {
+  if command -v timeout >/dev/null 2>&1; then timeout 30 "$@"; else "$@"; fi
+}
+
+if command -v systemctl >/dev/null 2>&1 && [ -e "$UNIT_FILE" ]; then
+  limit systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
+fi
+rm -f "$WANTS_LINK" "$UNIT_FILE" 2>/dev/null || true
+if command -v systemctl >/dev/null 2>&1; then
+  limit systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+rm -rf "$APP_DIR" 2>/dev/null || true
+if [ -d "$SECRETS_DIR" ]; then
+  if command -v shred >/dev/null 2>&1; then
+    find "$SECRETS_DIR" -type f -exec shred -u -z {} \; 2>/dev/null || true
+  fi
+  rm -rf "$SECRETS_DIR" 2>/dev/null || true
+fi
+echo "signagex-player: retired the legacy CapMetro LumApps helper (now the server-side lumapps plugin)"
+exit 0
