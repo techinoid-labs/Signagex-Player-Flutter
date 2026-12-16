@@ -29,6 +29,19 @@ const String mqttWebSocketPath = '/mqtt';
 Future<void> _debugLog(String message) =>
     debug.debugLog('MqttClientService', message);
 
+/// MQTT keep-alive, in seconds. It must also go in the CONNECT message
+/// (keepAliveFor): a custom connect message without it sends 0, and the
+/// broker then never drops a dead connection (nor publishes its Last Will).
+const int mqttKeepAliveSeconds = 30;
+
+/// The Last Will: this connection's `session` and when it connected, so the
+/// backend can tell an older connection's offline from a real one.
+Map<String, Object> offlineWillPayload(String session, DateTime connectedAt) => {
+      'status': 'offline',
+      'session': session,
+      'connected_at': connectedAt.millisecondsSinceEpoch,
+    };
+
 /// A fresh id for one MQTT connection (status `session`).
 String newStatusSession() {
   final random = Random.secure();
@@ -38,15 +51,21 @@ String newStatusSession() {
 }
 
 /// Adds the connection's `session` to a `{status: online|offline}` message
-/// that has none. Anything else is returned unchanged.
-String withStatusSession(String message, String session) {
+/// that has none, and to an `online` its time (`ts`, ms), as the Linux player
+/// sends them. Anything else is returned unchanged.
+String withStatusSession(String message, String session, {DateTime? now}) {
   try {
     final decoded = jsonDecode(message);
     if (decoded is! Map || decoded['status'] == null) return message;
-    if (decoded['session'] is String && (decoded['session'] as String).isNotEmpty) {
-      return message;
-    }
-    return jsonEncode({...decoded, 'session': session});
+    final hasSession =
+        decoded['session'] is String && (decoded['session'] as String).isNotEmpty;
+    final needsTs = decoded['status'] == 'online' && decoded['ts'] == null;
+    if (hasSession && !needsTs) return message;
+    return jsonEncode({
+      ...decoded,
+      if (!hasSession) 'session': session,
+      if (needsTs) 'ts': (now ?? DateTime.now()).millisecondsSinceEpoch,
+    });
   } catch (_) {
     return message;
   }
@@ -118,6 +137,19 @@ class MqttClientService {
   /// handler above.
   void Function(String)? onKioskMessageReceived;
 
+  /// Called after every (re)connect. The player says what it plays only when
+  /// that changes, so after a reconnect it says it once more: the CMS waits
+  /// for that line before deciding a screen lost its content.
+  void Function()? onBackOnline;
+
+  void _notifyBackOnline() {
+    try {
+      onBackOnline?.call();
+    } catch (error) {
+      print('MQTT_LOGS:: onBackOnline failed: $error');
+    }
+  }
+
   // Feeds the "connectivity" block of the resource_usage payload, mirroring
   // MqttClientHelper.getMqttStats() on the Android player.
   int successRequests = 0;
@@ -158,7 +190,7 @@ class MqttClientService {
 
     _client.websocketProtocols = ['mqtt'];
 
-    _client.keepAlivePeriod = 60;
+    _client.keepAlivePeriod = mqttKeepAliveSeconds;
     _client.logging(on: true);
 
     _client.autoReconnect = true;
@@ -331,6 +363,7 @@ class MqttClientService {
       final clientId = await _getStableClientId();
       final connMessage = MqttConnectMessage()
           .withClientIdentifier(clientId)
+          .keepAliveFor(mqttKeepAliveSeconds)
           .startClean();
 
       // Matches the working Android player's presence protocol: a Last Will
@@ -348,10 +381,11 @@ class MqttClientService {
       // an older connection's will that lands after a newer "online"
       // (mqtt-player.handler handlePlayerStatus).
       _session = newStatusSession();
+      final connectedAt = DateTime.now();
       if (globleTopic.isNotEmpty) {
         final willPayload = Uint8Buffer();
         willPayload.addAll(utf8.encode(
-            jsonEncode({'status': 'offline', 'session': _session})));
+            jsonEncode(offlineWillPayload(_session, connectedAt))));
         connMessage
             .will()
             .withWillTopic('$globleTopic/player_status')
@@ -426,6 +460,7 @@ class MqttClientService {
               jsonEncode({'status': 'online'}),
             );
           }
+          _notifyBackOnline();
 
           return;
         } else if (connectionState == MqttConnectionState.faulted ||
@@ -655,6 +690,14 @@ class MqttClientService {
       return;
     }
     _publishNow(topic, message, qos, retain);
+  }
+
+  /// Sent now even in data saving mode. Only for the one log line the CMS
+  /// needs promptly: what the screen is playing, which it waits for after a
+  /// reconnect before deciding the screen lost its content.
+  void publishUnbatched(String topic, String message) {
+    if (topic.trim().isEmpty) return;
+    _publishNow(topic, message, MqttQos.atMostOnce, false);
   }
 
   void _publishNow(String topic, String message, MqttQos qos, bool retain) {

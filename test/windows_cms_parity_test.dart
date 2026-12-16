@@ -95,8 +95,15 @@ void main() {
 
   group('MQTT hygiene (L06-L08)', () {
     test('every status carries the connection session; others untouched', () {
-      final tagged = jsonDecode(withStatusSession('{"status":"online"}', 's1'));
-      expect(tagged, {'status': 'online', 'session': 's1'});
+      final tagged = jsonDecode(withStatusSession('{"status":"online"}', 's1',
+          now: DateTime.fromMillisecondsSinceEpoch(1234)));
+      // An online also carries its time (ts), as on Linux.
+      expect(tagged, {'status': 'online', 'session': 's1', 'ts': 1234});
+      // An offline gets the session only; a message with both is untouched.
+      expect(jsonDecode(withStatusSession('{"status":"offline"}', 's1')),
+          {'status': 'offline', 'session': 's1'});
+      const full = '{"status":"online","session":"x","ts":5}';
+      expect(withStatusSession(full, 's1'), full);
       // An explicit session is kept.
       expect(
           jsonDecode(withStatusSession(
