@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../widgets/linux_configured_surface.dart';
 import '../widgets/linux_trigger_surface.dart';
@@ -24,6 +25,8 @@ import '../views/play_list_view.dart';
 import '../views/player_stopped_view.dart';
 import '../views/setup_hotspot_view.dart';
 import '../widgets/linux_plugin_host.dart';
+import '../widgets/emergency_alert_surface.dart';
+import '../services/linux_configuration.dart';
 
 class MqttProvider extends StatefulWidget {
   final Widget child;
@@ -78,13 +81,23 @@ class _MqttProviderState extends State<MqttProvider> {
             onKeyEvent: (_,event) => Platform.isLinux && event is KeyDownEvent && LinuxInteractivity.instance.key(event.logicalKey.keyLabel,consumeOnly:true) ? KeyEventResult.handled : KeyEventResult.ignored,
             child: GestureDetector(
               onTapUp: _onTap,
-              child: LinuxConfiguredSurface(applySchedule: [MqttState.campaignScreen,MqttState.playlistScreen,MqttState.noContent].contains(viewModel.state),child: Platform.isLinux ? LinuxPluginHost(child: LinuxTriggerSurface(child: LinuxKioskSurface(state: viewModel.state, child: _linuxScreen(viewModel.state)))) : _getScreenForState(viewModel.state)),
+              child: _withEmergencyAlerts(LinuxConfiguredSurface(applySchedule: [MqttState.campaignScreen,MqttState.playlistScreen,MqttState.noContent].contains(viewModel.state),child: Platform.isLinux ? LinuxPluginHost(child: LinuxTriggerSurface(child: LinuxKioskSurface(state: viewModel.state, child: _linuxScreen(viewModel.state)))) : _getScreenForState(viewModel.state))),
             ),
           );
         },
       ),
     );
   }
+
+  /// Linux: an emergency alert (Emergency alerts plugin) shows over
+  /// everything, including the off-hours screen, kiosks and triggers, and
+  /// mutes content audio while it shows.
+  Widget _withEmergencyAlerts(Widget screen) => Platform.isLinux
+      ? EmergencyAlertSurface(
+          onShowingChanged: (showing) => unawaited(LinuxConfiguration.instance.setAlertMute(showing)),
+          child: screen,
+        )
+      : screen;
 
   void _onKey(RawKeyEvent event) {
     if (event is RawKeyDownEvent) {

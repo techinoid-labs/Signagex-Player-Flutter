@@ -171,3 +171,12 @@ flutter:
   #
   # For details regarding fonts from package dependencies,
   # see https://flutter.dev/to/font-from-package
+
+  # Emergency alert screen (widgets/emergency_alert_surface.dart). SIL Open
+  # Font License, see assets/fonts/atkinson/OFL.txt.
+  fonts:
+    - family: AtkinsonHyperlegible
+      fonts:
+        - asset: assets/fonts/atkinson/AtkinsonHyperlegible-Regular.ttf
+        - asset: assets/fonts/atkinson/AtkinsonHyperlegible-Bold.ttf
+          weight: 700
