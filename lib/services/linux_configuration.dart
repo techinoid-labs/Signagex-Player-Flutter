@@ -52,7 +52,10 @@ class LinuxConfiguration extends ChangeNotifier {
   bool _updatePermission = false;
   bool _ticking = false;
   bool _closed = false;
+  /// What the CMS settings want ('1' muted, '0' not); an emergency alert
+  /// mutes on top of this and gives it back when it ends.
   String? _lastMute;
+  bool _alertMute = false;
   int? _lastBrightness;
   int? _previousVolume;
   DateTime? _volumeUntil;
@@ -494,11 +497,13 @@ class LinuxConfiguration extends ChangeNotifier {
       await command(
           'wpctl', ['set-volume', '@DEFAULT_AUDIO_SINK@', '$percent%']);
     } else if (key == 'mute_audio') {
-      await command('wpctl', [
-        'set-mute',
-        '@DEFAULT_AUDIO_SINK@',
-        value == true || !working ? '1' : '0'
-      ]);
+      if (!_alertMute) {
+        await command('wpctl', [
+          'set-mute',
+          '@DEFAULT_AUDIO_SINK@',
+          value == true || !working ? '1' : '0'
+        ]);
+      }
       _lastMute = value == true || !working ? '1' : '0';
     } else if (key == 'volume_timeout') {
       final number = num.tryParse(value.toString());
@@ -748,7 +753,7 @@ class LinuxConfiguration extends ChangeNotifier {
       final mute = values['mute_audio'] == true || !working ? '1' : '0';
       if (_lastMute != mute &&
           (values.containsKey('mute_audio') || !working || _lastMute != null)) {
-        await command('wpctl', ['set-mute', '@DEFAULT_AUDIO_SINK@', mute]);
+        if (!_alertMute) await command('wpctl', ['set-mute', '@DEFAULT_AUDIO_SINK@', mute]);
         _lastMute = mute;
       }
       if (_volumeUntil != null && !now.isBefore(_volumeUntil!)) {
@@ -858,6 +863,19 @@ class LinuxConfiguration extends ChangeNotifier {
 
   void markContentUpdate() {
     _lastDownload = clock();
+  }
+
+  /// Mutes content audio while an emergency alert is on screen; afterwards
+  /// the audio goes back to what the settings want. Never throws.
+  Future<void> setAlertMute(bool on) async {
+    if (_alertMute == on) return;
+    _alertMute = on;
+    final mute = on || _lastMute == '1' ? '1' : '0';
+    try {
+      await command('wpctl', ['set-mute', '@DEFAULT_AUDIO_SINK@', mute]);
+    } catch (_) {
+      // No audio server (or no wpctl): nothing to mute.
+    }
   }
 
   void close() {
