@@ -2199,13 +2199,25 @@ class MqttViewModel extends ChangeNotifier {
     }
   }
 
+  /// A campaign pass is running (checking files or downloading). The publish
+  /// handler starts one per media item; the Downloading state used to stop the
+  /// repeats, but a pass that needs no download never enters it.
+  bool _campaignPassRunning = false;
+
+  /// Counts publish_campaign messages. A pass that finishes after a newer
+  /// publish arrived runs once more (Linux), so the newest campaign list gets
+  /// its files; the restart used to cover this.
+  int _publishGeneration = 0;
+
   void _startDownloadingForCampaign() async {
-    if (_state == MqttState.downloading) {
+    if (_state == MqttState.downloading || _campaignPassRunning) {
       // The pass already running acknowledges any pending publish when it
       // finishes.
       print("Downloads are already in progress.");
       return;
     }
+    _campaignPassRunning = true;
+    final generation = _publishGeneration;
     final failures = <String>[];
     try {
       await _downloadCampaign(failures);
@@ -2213,7 +2225,15 @@ class MqttViewModel extends ChangeNotifier {
       failures.add('campaign download failed: $e');
       rethrow;
     } finally {
-      _flushContentSyncAcks(failures);
+      _campaignPassRunning = false;
+      if (Platform.isLinux && generation != _publishGeneration) {
+        // A newer publish came in during this pass; the next pass applies it
+        // and acknowledges both.
+        print('A newer campaign publish arrived during the pass; running it again.');
+        _startDownloadingForCampaign();
+      } else {
+        _flushContentSyncAcks(failures);
+      }
     }
   }
 
@@ -2252,6 +2272,24 @@ class MqttViewModel extends ChangeNotifier {
       'C',
     );
     // #endregion
+
+    // Linux: every file already on this screen (or unchanged on the server
+    // since an earlier publish) means nothing to download. The Downloading
+    // screen is skipped, so content handed back after a Photo Wall (or any
+    // republish of the same files) appears without it.
+    if (_downloadCount > 0 &&
+        Platform.isLinux &&
+        await _useFilesAlreadyOnScreen(downloadTargets, contentRevision)) {
+      print('All $_downloadCount campaign file(s) are already on this screen; no download needed.');
+      _selectCompositionCampaignIndexIfPresent();
+      final ready = _campaignModel?.data?.playerCampaigns ?? const [];
+      _state = ready.isNotEmpty && !_campaignIsPlayable(ready[_currentIndexOfCapmaign])
+          ? MqttState.noContent
+          : MqttState.campaignScreen;
+      notifyListeners();
+      if (_state == MqttState.campaignScreen) startPlaylistTimerForCampaign();
+      return;
+    }
 
     if (_downloadCount > 0) {
       _state = MqttState.downloading;
@@ -2358,6 +2396,52 @@ class MqttViewModel extends ChangeNotifier {
       _state = MqttState.campaignScreen;
     }
     notifyListeners();
+    // Linux keeps its view across a publish (no restart): the campaign timer
+    // starts over with the new campaigns and their durations.
+    if (Platform.isLinux && _state == MqttState.campaignScreen) startPlaylistTimerForCampaign();
+  }
+
+  /// Points every target at its local file when none needs a transfer, and
+  /// says so; changes nothing (false) if any file would have to be downloaded.
+  Future<bool> _useFilesAlreadyOnScreen(
+      List<MediaItem> targets, String revision) async {
+    final local = <MediaItem, String>{};
+    final original = <MediaItem, String>{};
+    for (final media in targets) {
+      final url = media.mediaType?.toLowerCase() == 'sticker'
+          ? (media.settings?.remoteSrc ?? media.mediaUrl)
+          : media.mediaUrl;
+      if (url == null || url.trim().isEmpty) continue;
+      var full = url.trim();
+      if (full.startsWith('/') && !full.startsWith('//')) full = 'https://signagexai.com$full';
+      if (!full.startsWith('http://') && !full.startsWith('https://')) continue;
+      final String? path;
+      try {
+        path = await LinuxAssetCache.media.ready(full, revision: revision);
+      } catch (_) {
+        return false;
+      }
+      if (path == null) return false;
+      local[media] = path;
+      original[media] = url;
+    }
+    local.forEach((media, path) {
+      if (media.mediaType?.toLowerCase() == 'sticker') {
+        media.settings ??= Settings();
+        media.settings!.remoteSrc = path;
+        media.mediaUrl = path;
+      } else if (media.isAd || idLooksLikeAdSlot(media.id)) {
+        media.settings ??= Settings();
+        final o = original[media]!;
+        if (o.startsWith('http')) media.settings!.creativeUrl = o;
+        media.mediaUrl = path;
+      } else {
+        media.mediaUrl = path;
+      }
+    });
+    _completedDownloadCount = _downloadCount;
+    _overallProgress = 1.0;
+    return true;
   }
 
   bool _isNestedCampaignMediaItem(MediaItem media) {
@@ -3792,6 +3876,7 @@ class MqttViewModel extends ChangeNotifier {
 
       _mqttClientService.publish(topic, jsonEncode(sendLog));
       _msg = jsonObj["action"];
+      _publishGeneration++;
       _campaignModel = normalizeCampaignResponse(
         campaignModelFromJson(jsonEncode(jsonObj)),
         jsonObj,
@@ -3850,6 +3935,13 @@ class MqttViewModel extends ChangeNotifier {
       // (useful if some screens are not wired to rebuild correctly).
       //
       // Guarded to avoid restart loops if broker re-sends retained messages.
+      //
+      // Not on Linux: the restart rebuilt the whole app, this view model and
+      // its MQTT connection included, so every publish went black, showed
+      // Connecting or Downloading, reconnected and started the content again
+      // (black frames when a Photo Wall took over or handed back, and a late
+      // CMS status). The campaign view already rebuilds from this model, keyed
+      // by campaign and zone, and the campaign timer restarts after the pass.
       try {
         final prefs = await SharedPreferences.getInstance();
         final payload = jsonEncode(jsonObj);
@@ -3857,7 +3949,9 @@ class MqttViewModel extends ChangeNotifier {
         if (prev != payload) {
           await prefs.setString('last_publish_campaign_payload', payload);
           final ctx = boundaryKey.currentContext;
-          if (ctx != null) {
+          if (Platform.isLinux) {
+            debugPrint('MQTT_LOGS:: publish_campaign applied in place (no restart on Linux)');
+          } else if (ctx != null) {
             Phoenix.rebirth(ctx);
           } else {
             debugPrint('MQTT_LOGS:: Phoenix context not available for restart');
@@ -3915,7 +4009,10 @@ class MqttViewModel extends ChangeNotifier {
       }
       // No media items (e.g. every campaign unpublished), so no download
       // pass will acknowledge this push.
-      if (!downloadStarted) _flushContentSyncAcks(const []);
+      if (!downloadStarted) {
+        _flushContentSyncAcks(const []);
+        if (Platform.isLinux && _state == MqttState.campaignScreen) startPlaylistTimerForCampaign();
+      }
     } else if (jsonObj["action"] == "publish_interactivity") {
       _interactivityModel = interactivityModelFromJson(jsonEncode(jsonObj));
       print("i am in intractvity");
