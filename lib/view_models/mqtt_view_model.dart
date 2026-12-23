@@ -2204,6 +2204,11 @@ class MqttViewModel extends ChangeNotifier {
   /// repeats, but a pass that needs no download never enters it.
   bool _campaignPassRunning = false;
 
+  /// Counts publish_campaign messages. A pass that finishes after a newer
+  /// publish arrived runs once more (Linux), so the newest campaign list gets
+  /// its files; the restart used to cover this.
+  int _publishGeneration = 0;
+
   void _startDownloadingForCampaign() async {
     if (_state == MqttState.downloading || _campaignPassRunning) {
       // The pass already running acknowledges any pending publish when it
@@ -2212,6 +2217,7 @@ class MqttViewModel extends ChangeNotifier {
       return;
     }
     _campaignPassRunning = true;
+    final generation = _publishGeneration;
     final failures = <String>[];
     try {
       await _downloadCampaign(failures);
@@ -2220,7 +2226,14 @@ class MqttViewModel extends ChangeNotifier {
       rethrow;
     } finally {
       _campaignPassRunning = false;
-      _flushContentSyncAcks(failures);
+      if (Platform.isLinux && generation != _publishGeneration) {
+        // A newer publish came in during this pass; the next pass applies it
+        // and acknowledges both.
+        print('A newer campaign publish arrived during the pass; running it again.');
+        _startDownloadingForCampaign();
+      } else {
+        _flushContentSyncAcks(failures);
+      }
     }
   }
 
@@ -3863,6 +3876,7 @@ class MqttViewModel extends ChangeNotifier {
 
       _mqttClientService.publish(topic, jsonEncode(sendLog));
       _msg = jsonObj["action"];
+      _publishGeneration++;
       _campaignModel = normalizeCampaignResponse(
         campaignModelFromJson(jsonEncode(jsonObj)),
         jsonObj,
