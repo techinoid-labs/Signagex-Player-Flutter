@@ -77,6 +77,48 @@ void main() {
       expect((await directory.list().toList()).any((f) => f.path.endsWith('.part')), isFalse);
     } finally { await server.close(force: true); await directory.delete(recursive: true); }
   });
+  test('a new publication reuses an unchanged file without a transfer, and ready() never downloads', () async {
+    final directory = await Directory.systemTemp.createTemp('signagex-reuse-');
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    var tag = '"v1"';
+    var content = [1, 2, 3];
+    var bodies = 0;
+    server.listen((request) async {
+      request.response.headers.set(HttpHeaders.etagHeader, tag);
+      if (request.headers.value(HttpHeaders.ifNoneMatchHeader) == tag) {
+        request.response.statusCode = HttpStatus.notModified;
+      } else {
+        bodies++;
+        request.response.add(content);
+      }
+      await request.response.close();
+    });
+    try {
+      final cache = LinuxAssetCache(directory: directory, maxBytes: 100);
+      final url = 'http://127.0.0.1:${server.port}/brightsign.mp4';
+      // nothing saved yet: ready() answers null and transfers nothing
+      expect(await cache.ready(url, revision: 'r1'), isNull);
+      expect(bodies, 0);
+      final first = (await cache.fetch(url, revision: 'r1'))!;
+      expect(bodies, 1);
+      // the next publish (new revision) of the same unchanged file: no bytes sent
+      final second = await cache.ready(url, revision: 'r2');
+      expect(second, isNotNull);
+      expect(second, isNot(first)); // its own copy: the playing file is never touched
+      expect(await File(second!).readAsBytes(), [1, 2, 3]);
+      expect(bodies, 1);
+      // and it is now this publication's verified entry, offline too
+      expect(await cache.fetch(url, revision: 'r2'), second);
+      // the file changed on the server: ready() says a download is needed, fetch gets new bytes
+      tag = '"v2"';
+      content = [4, 5, 6];
+      expect(await cache.ready(url, revision: 'r3'), isNull);
+      final third = (await cache.fetch(url, revision: 'r3'))!;
+      expect(await File(third).readAsBytes(), [4, 5, 6]);
+      expect(await File(first).readAsBytes(), [1, 2, 3]);
+      expect((await directory.list().toList()).any((f) => f.path.endsWith('.part')), isFalse);
+    } finally { await server.close(force: true); await directory.delete(recursive: true); }
+  });
   test('gzip transfer length is checked in the saved representation', () async {
     final directory = await Directory.systemTemp.createTemp('signagex-gzip-');
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);

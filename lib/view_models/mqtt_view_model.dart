@@ -2253,6 +2253,23 @@ class MqttViewModel extends ChangeNotifier {
     );
     // #endregion
 
+    // Linux: every file already on this screen (or unchanged on the server
+    // since an earlier publish) means nothing to download. The Downloading
+    // screen is skipped, so content handed back after a Photo Wall (or any
+    // republish of the same files) appears without it.
+    if (_downloadCount > 0 &&
+        Platform.isLinux &&
+        await _useFilesAlreadyOnScreen(downloadTargets, contentRevision)) {
+      print('All $_downloadCount campaign file(s) are already on this screen; no download needed.');
+      _selectCompositionCampaignIndexIfPresent();
+      final ready = _campaignModel?.data?.playerCampaigns ?? const [];
+      _state = ready.isNotEmpty && !_campaignIsPlayable(ready[_currentIndexOfCapmaign])
+          ? MqttState.noContent
+          : MqttState.campaignScreen;
+      notifyListeners();
+      return;
+    }
+
     if (_downloadCount > 0) {
       _state = MqttState.downloading;
       notifyListeners();
@@ -2358,6 +2375,49 @@ class MqttViewModel extends ChangeNotifier {
       _state = MqttState.campaignScreen;
     }
     notifyListeners();
+  }
+
+  /// Points every target at its local file when none needs a transfer, and
+  /// says so; changes nothing (false) if any file would have to be downloaded.
+  Future<bool> _useFilesAlreadyOnScreen(
+      List<MediaItem> targets, String revision) async {
+    final local = <MediaItem, String>{};
+    final original = <MediaItem, String>{};
+    for (final media in targets) {
+      final url = media.mediaType?.toLowerCase() == 'sticker'
+          ? (media.settings?.remoteSrc ?? media.mediaUrl)
+          : media.mediaUrl;
+      if (url == null || url.trim().isEmpty) continue;
+      var full = url.trim();
+      if (full.startsWith('/') && !full.startsWith('//')) full = 'https://signagexai.com$full';
+      if (!full.startsWith('http://') && !full.startsWith('https://')) continue;
+      final String? path;
+      try {
+        path = await LinuxAssetCache.media.ready(full, revision: revision);
+      } catch (_) {
+        return false;
+      }
+      if (path == null) return false;
+      local[media] = path;
+      original[media] = url;
+    }
+    local.forEach((media, path) {
+      if (media.mediaType?.toLowerCase() == 'sticker') {
+        media.settings ??= Settings();
+        media.settings!.remoteSrc = path;
+        media.mediaUrl = path;
+      } else if (media.isAd || idLooksLikeAdSlot(media.id)) {
+        media.settings ??= Settings();
+        final o = original[media]!;
+        if (o.startsWith('http')) media.settings!.creativeUrl = o;
+        media.mediaUrl = path;
+      } else {
+        media.mediaUrl = path;
+      }
+    });
+    _completedDownloadCount = _downloadCount;
+    _overallProgress = 1.0;
+    return true;
   }
 
   bool _isNestedCampaignMediaItem(MediaItem media) {
