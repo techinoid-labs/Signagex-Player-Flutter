@@ -2199,13 +2199,19 @@ class MqttViewModel extends ChangeNotifier {
     }
   }
 
+  /// A campaign pass is running (checking files or downloading). The publish
+  /// handler starts one per media item; the Downloading state used to stop the
+  /// repeats, but a pass that needs no download never enters it.
+  bool _campaignPassRunning = false;
+
   void _startDownloadingForCampaign() async {
-    if (_state == MqttState.downloading) {
+    if (_state == MqttState.downloading || _campaignPassRunning) {
       // The pass already running acknowledges any pending publish when it
       // finishes.
       print("Downloads are already in progress.");
       return;
     }
+    _campaignPassRunning = true;
     final failures = <String>[];
     try {
       await _downloadCampaign(failures);
@@ -2213,6 +2219,7 @@ class MqttViewModel extends ChangeNotifier {
       failures.add('campaign download failed: $e');
       rethrow;
     } finally {
+      _campaignPassRunning = false;
       _flushContentSyncAcks(failures);
     }
   }
@@ -2267,6 +2274,7 @@ class MqttViewModel extends ChangeNotifier {
           ? MqttState.noContent
           : MqttState.campaignScreen;
       notifyListeners();
+      if (_state == MqttState.campaignScreen) startPlaylistTimerForCampaign();
       return;
     }
 
@@ -2375,6 +2383,9 @@ class MqttViewModel extends ChangeNotifier {
       _state = MqttState.campaignScreen;
     }
     notifyListeners();
+    // Linux keeps its view across a publish (no restart): the campaign timer
+    // starts over with the new campaigns and their durations.
+    if (Platform.isLinux && _state == MqttState.campaignScreen) startPlaylistTimerForCampaign();
   }
 
   /// Points every target at its local file when none needs a transfer, and
@@ -3910,6 +3921,13 @@ class MqttViewModel extends ChangeNotifier {
       // (useful if some screens are not wired to rebuild correctly).
       //
       // Guarded to avoid restart loops if broker re-sends retained messages.
+      //
+      // Not on Linux: the restart rebuilt the whole app, this view model and
+      // its MQTT connection included, so every publish went black, showed
+      // Connecting or Downloading, reconnected and started the content again
+      // (black frames when a Photo Wall took over or handed back, and a late
+      // CMS status). The campaign view already rebuilds from this model, keyed
+      // by campaign and zone, and the campaign timer restarts after the pass.
       try {
         final prefs = await SharedPreferences.getInstance();
         final payload = jsonEncode(jsonObj);
@@ -3917,7 +3935,9 @@ class MqttViewModel extends ChangeNotifier {
         if (prev != payload) {
           await prefs.setString('last_publish_campaign_payload', payload);
           final ctx = boundaryKey.currentContext;
-          if (ctx != null) {
+          if (Platform.isLinux) {
+            debugPrint('MQTT_LOGS:: publish_campaign applied in place (no restart on Linux)');
+          } else if (ctx != null) {
             Phoenix.rebirth(ctx);
           } else {
             debugPrint('MQTT_LOGS:: Phoenix context not available for restart');
@@ -3975,7 +3995,10 @@ class MqttViewModel extends ChangeNotifier {
       }
       // No media items (e.g. every campaign unpublished), so no download
       // pass will acknowledge this push.
-      if (!downloadStarted) _flushContentSyncAcks(const []);
+      if (!downloadStarted) {
+        _flushContentSyncAcks(const []);
+        if (Platform.isLinux && _state == MqttState.campaignScreen) startPlaylistTimerForCampaign();
+      }
     } else if (jsonObj["action"] == "publish_interactivity") {
       _interactivityModel = interactivityModelFromJson(jsonEncode(jsonObj));
       print("i am in intractvity");
