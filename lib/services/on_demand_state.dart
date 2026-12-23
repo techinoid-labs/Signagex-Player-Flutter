@@ -19,6 +19,9 @@ class OnDemandState {
   String get mode => _mode;
   bool get active => _campaignId != null;
 
+  /// Played until stopped (or midnight), not a number of times.
+  bool get untilStopped => _campaignId != null && _playsLeft == null;
+
   bool isFor(String? campaignId) =>
       _campaignId != null && campaignId != null && campaignId == _campaignId;
 

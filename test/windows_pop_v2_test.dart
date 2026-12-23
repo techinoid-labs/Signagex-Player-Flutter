@@ -117,6 +117,62 @@ void main() {
     expect(keyCalls, 2);
   });
 
+  test('lost key: warns once in Device Events, asks every 9 minutes, says when restored',
+      () async {
+    var now = DateTime.utc(2026, 12, 24, 10);
+    var status = 409;
+    var calls = 0;
+    final logs = <List<String>>[];
+    final key = PopKey(
+      storageDir: () async => dir,
+      clock: () => now,
+      post: (url, body) async {
+        calls++;
+        return http.Response(
+            status == 201 ? jsonEncode({'key': _key}) : '{"code":"key_exists"}', status);
+      },
+    )..deviceLog = (m, t) => logs.add([t, m]);
+
+    expect(await key.key('ABC123'), isNull);
+    expect(key.keyLost, isTrue);
+    expect(logs, [
+      ['warning', PopKey.lostKeyMessage]
+    ]);
+    // Each unsigned batch is refused (signature_required): no extra requests.
+    await key.rejected('signature_required');
+    now = now.add(const Duration(minutes: 5));
+    expect(await key.key('ABC123'), isNull);
+    expect(calls, 1);
+    now = now.add(const Duration(minutes: 4, seconds: 1));
+    expect(await key.key('ABC123'), isNull);
+    expect(calls, 2);
+    expect(logs, hasLength(1), reason: 'warned once');
+
+    // Reset in the CMS: the next ask gets a key.
+    status = 201;
+    now = now.add(PopKey.retryAfterConflict);
+    expect(await key.key('ABC123'), _key);
+    expect(key.keyLost, isFalse);
+    expect(logs.last, ['info', PopKey.restoredMessage]);
+    expect(PopKey.lostKeyMessage, contains('Reset reporting key'));
+  });
+
+  test('bad_signature drops the stored key and asks for a new one at once', () async {
+    var calls = 0;
+    final keys = [_key, 'ff' * 32];
+    final key = PopKey(
+      storageDir: () async => dir,
+      post: (url, body) async => http.Response(jsonEncode({'key': keys[calls++]}), 201),
+    );
+    expect(await key.key('ABC123'), _key);
+    await key.rejected('stale_signature');
+    // Only re-checked: the server hands the same key or a 409.
+    await key.rejected('bad_signature');
+    expect(File('${dir.path}${Platform.pathSeparator}pop_key.json').existsSync(), isFalse);
+    expect(await key.key('ABC123'), 'ff' * 32);
+    expect(calls, 2);
+  });
+
   test('ad proof of play carries one client_event_id through retries', () {
     final request = AdProofOfPlayRequest(
       playerCode: 'P',

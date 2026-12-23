@@ -498,6 +498,11 @@ class MediaItem {
   /// whole, text and ads.
   String? itemId;
 
+  /// The playlist this item came from when the backend expanded a playlist
+  /// inside a campaign zone or on a layout canvas (`source_playlist_id`):
+  /// copied onto its proof of play so that playlist's panel counts it.
+  String? sourcePlaylistId;
+
   /// An ad space's weekly rules (`ad_slot.schedule.rules`), which carry its
   /// hourly play cap. See AdFrequencyPolicy.
   List<Map>? adScheduleRules;
@@ -515,6 +520,7 @@ class MediaItem {
     this.canvas,
     this.id,
     this.itemId,
+    this.sourcePlaylistId,
     this.adScheduleRules,
     this.dataFeed,
   });
@@ -535,6 +541,7 @@ class MediaItem {
         canvas: canvas,
         id: id,
         itemId: itemId,
+        sourcePlaylistId: sourcePlaylistId,
         adScheduleRules: adScheduleRules,
         dataFeed: dataFeed,
       );
@@ -1525,6 +1532,10 @@ class MediaItem {
       itemId: (json['item_id']?.toString().trim().isNotEmpty ?? false)
           ? json['item_id'].toString().trim()
           : null,
+      sourcePlaylistId:
+          (json['source_playlist_id']?.toString().trim().isNotEmpty ?? false)
+              ? json['source_playlist_id'].toString().trim()
+              : null,
       adScheduleRules: _adScheduleRules(json),
     );
   }
@@ -1549,6 +1560,7 @@ class MediaItem {
         "canvas": canvas?.toJson(),
         "id": id,
         "item_id": itemId,
+        if (sourcePlaylistId != null) "source_playlist_id": sourcePlaylistId,
       };
 }
 
@@ -2617,9 +2629,11 @@ extension MediaItemAdExtensions on MediaItem {
     int? completionPercent,
     String? errorMessage,
     DateTime? playedAt,
+    // A partial play: the seconds it was on screen (as Android and Chrome).
+    int? shownSeconds,
   }) {
     final s = settings;
-    final durationSeconds = s?.duration ?? 0;
+    final durationSeconds = shownSeconds ?? s?.duration ?? 0;
     final resolvedCompletion = completionPercent ??
         (status == 'completed' ? 100 : 0);
 

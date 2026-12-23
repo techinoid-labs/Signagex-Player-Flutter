@@ -32,8 +32,12 @@ class PopSigning {
 /// 201 = the key, 409 = already issued), kept in the app's private data
 /// folder. Without a key plays and screenshots go unsigned (v1), which the
 /// CMS accepts from a screen that has none. A 409 with no stored key means
-/// an admin has to reset the reporting key in the CMS; until then the
-/// player keeps sending unsigned and asks again every few hours.
+/// an admin has to reset the reporting key in the CMS: the screen says so in
+/// Device Events, keeps its plays and asks again every 9 minutes (plays are
+/// sent every 5), so a reset is picked up within about 10 minutes, and then
+/// says the key is restored. A 401 `bad_signature` (the CMS reset the key
+/// while this screen still held the old one) drops the stored key and asks
+/// for a new one at once.
 class PopKey {
   PopKey({
     Future<Directory> Function()? storageDir,
@@ -47,20 +51,58 @@ class PopKey {
 
   static const _fileName = 'pop_key.json';
   static const retryAfterFailure = Duration(minutes: 15);
-  static const retryAfterConflict = Duration(hours: 6);
+  static const retryAfterConflict = Duration(minutes: 9);
+
+  /// Device Events texts (the same words as Android and Chrome).
+  static const lostKeyMessage =
+      'Proof of play is being refused: this screen no longer has its reporting key '
+      "(for example after the app's data was cleared), but the CMS still holds the old one. "
+      'Use "Reset reporting key" for this screen in the CMS. Plays are kept on the screen '
+      'and sent once the key is reset.';
+  static const restoredMessage =
+      'Reporting key restored: proof of play and proof screenshots are being accepted again.';
 
   final Future<Directory> Function() _storageDir;
   final Future<http.Response> Function(Uri url, String body) _post;
   final DateTime Function() _clock;
 
+  /// Sends a line to the CMS's Device Events (`player_logs`); set by the
+  /// MQTT view model once connected. `type` is `warning` or `info`.
+  void Function(String message, String type)? deviceLog;
+
   String? _key;
   String? _keyPlayer;
   bool _loaded = false;
   bool _recheck = false;
+  bool _lost = false;
   DateTime? _nextRequest;
+
+  /// True after "key exists but none stored", until a new key arrives.
+  bool get keyLost => _lost;
 
   /// A 401 (bad or required signature): ask again at the next use.
   void recheck() => _recheck = true;
+
+  /// A 401 from the backend. `bad_signature` means the CMS no longer holds
+  /// this key (reset in the CMS) or holds another one: the stored key is
+  /// dropped and a new one asked for at the next use. Anything else
+  /// (`signature_required`, `stale_signature`) only re-checks.
+  Future<void> rejected(String? reason) async {
+    // Key already known lost: the 9-minute retry handles it (a 401 for each
+    // unsigned batch must not turn that into a request every 5 minutes).
+    if (_lost && reason != 'bad_signature') return;
+    _recheck = true;
+    if (reason != 'bad_signature') return;
+    await _load();
+    if (_key == null) return;
+    _key = null;
+    _nextRequest = null;
+    try {
+      final f = await _file();
+      if (await f.exists()) await f.delete();
+    } catch (_) {}
+    debug.debugLog('PopKey', 'signature refused (bad_signature); stored key dropped');
+  }
 
   /// The key for [playerCode], fetching it if needed; null = send unsigned.
   Future<String?> key(String playerCode) async {
@@ -91,6 +133,10 @@ class PopKey {
           _recheck = false;
           await _save(playerCode);
           debug.debugLog('PopKey', 'reporting key received');
+          if (_lost) {
+            _lost = false;
+            deviceLog?.call(restoredMessage, 'info');
+          }
         } else {
           _nextRequest = now.add(retryAfterFailure);
         }
@@ -100,6 +146,10 @@ class PopKey {
         if (_key == null) {
           debug.debugLog('PopKey',
               'the CMS already issued a key this screen no longer has; reset the reporting key in the CMS');
+          if (!_lost) {
+            _lost = true;
+            deviceLog?.call(lostKeyMessage, 'warning');
+          }
         }
       } else {
         _nextRequest = now.add(retryAfterFailure);
