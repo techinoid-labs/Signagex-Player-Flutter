@@ -1,3 +1,5 @@
+import 'package:flutter/rendering.dart';
+import 'services/screen_handover.dart';
 import 'dart:io';
 import 'dart:async';
 import 'services/linux_configuration.dart';
@@ -80,6 +82,14 @@ void main() async {
   // globally.
   if (kDebugMode) {
     HttpOverrides.global = MyHttpOverrides();
+  }
+  if (Platform.isLinux) {
+    // The picture held over new content while it loads (ScreenHandover).
+    ScreenHandover.instance.capture = () async {
+      final boundary = boundaryKey.currentContext?.findRenderObject();
+      if (boundary is! RenderRepaintBoundary || !boundary.attached) return null;
+      return boundary.toImage(pixelRatio: ui.PlatformDispatcher.instance.views.first.devicePixelRatio);
+    };
   }
   runApp(Phoenix(
     child: MaterialApp(

@@ -1,3 +1,4 @@
+import '../services/screen_handover.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import '../widgets/linux_configured_surface.dart';
@@ -81,7 +82,7 @@ class _MqttProviderState extends State<MqttProvider> {
             onKeyEvent: (_,event) => Platform.isLinux && event is KeyDownEvent && LinuxInteractivity.instance.key(event.logicalKey.keyLabel,consumeOnly:true) ? KeyEventResult.handled : KeyEventResult.ignored,
             child: GestureDetector(
               onTapUp: _onTap,
-              child: _withEmergencyAlerts(LinuxConfiguredSurface(applySchedule: [MqttState.campaignScreen,MqttState.playlistScreen,MqttState.noContent].contains(viewModel.state),child: Platform.isLinux ? LinuxPluginHost(child: LinuxTriggerSurface(child: LinuxKioskSurface(state: viewModel.state, child: _linuxScreen(viewModel.state)))) : _getScreenForState(viewModel.state))),
+              child: _withEmergencyAlerts(LinuxConfiguredSurface(applySchedule: [MqttState.campaignScreen,MqttState.playlistScreen,MqttState.noContent].contains(viewModel.state),child: Platform.isLinux ? LinuxPluginHost(child: LinuxTriggerSurface(child: LinuxKioskSurface(state: viewModel.state, child: ScreenHandoverSurface(child: _linuxScreen(viewModel.state))))) : _getScreenForState(viewModel.state))),
             ),
           );
         },

@@ -1,3 +1,4 @@
+import '../services/screen_handover.dart';
 import 'dart:async';
 import 'dart:io';
 import '../services/linux_configuration.dart';
@@ -61,6 +62,21 @@ class _LinuxWebViewState extends State<LinuxWebView> {
   int _sdkLast = 0;
   Size? _size;
 
+  /// The held picture waits for this page's first load (ScreenHandover).
+  int? _handover;
+
+  void _handoverDone({Duration after = Duration.zero}) {
+    final token = _handover;
+    _handover = null;
+    if (token == null) return;
+    if (after == Duration.zero) {
+      ScreenHandover.instance.done(token);
+    } else {
+      // Loaded is not yet drawn: give the page a moment for its first frame.
+      Timer(after, () => ScreenHandover.instance.done(token));
+    }
+  }
+
   /// The page to load: a web app page gets the SDK's title carrier turned on.
   String get _url {
     final appId = webAppInstanceIdOf(widget.url);
@@ -70,6 +86,7 @@ class _LinuxWebViewState extends State<LinuxWebView> {
   @override
   void initState() {
     super.initState();
+    _handover = ScreenHandover.instance.waitFor();
     _controller = cef.WebviewManager().createWebView(
       loading: const Center(child: CircularProgressIndicator()),
     );
@@ -149,8 +166,10 @@ class _LinuxWebViewState extends State<LinuxWebView> {
         unawaited(LinuxConfiguration.instance.event?.call('Web page connection failed; automatic retry active', 'warning') ?? Future.value());
       }
       setState(() => _failed = true);
+      _handoverDone();
       unawaited(_retryFailedPage());
     } else {
+      _handoverDone(after: const Duration(milliseconds: 300));
       if (_failed) {
         print('[WEB_RECOVERY] page recovered');
         unawaited(LinuxConfiguration.instance.event?.call('Web page recovered', 'info') ?? Future.value());
@@ -292,6 +311,7 @@ class _LinuxWebViewState extends State<LinuxWebView> {
 
   @override
   void dispose() {
+    _handoverDone();
     _detachSdk();
     _timer?.cancel();
     _stallTimer?.cancel();
