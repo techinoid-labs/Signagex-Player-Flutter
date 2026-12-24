@@ -12,12 +12,17 @@ import 'pop_signing.dart';
 
 /// Content proof of play: what feeds the CMS content reports.
 ///
-/// Follows the backend's docs/PLAYER_PROOF_OF_PLAY_CONTRACT.md:
-/// - one entry per image/video play, keyed by the payload's `item_id`;
-/// - `completed` / `partial` / `failed`, `played_at` in UTC;
-/// - plays of the same content, UTC day, status and reason are added
-///   together while they wait, and an entry gets a fresh `client_event_id`
-///   whenever it changes, so a retry can never be counted twice;
+/// Follows the backend's docs/PLAYER_PROOF_OF_PLAY_V3.md:
+/// - one entry per play of a library item (`item_id`) or a web app / Photo
+///   Wall (`entity_type: web_app`, keyed by its instance id);
+/// - `completed` / `partial` (average percent) / `failed` (with a reason
+///   code), `played_at` = when the play started, in UTC;
+/// - plays are added together while they wait only when content, UTC day,
+///   status, reason, campaign, playlist, kind and failure reason all match,
+///   so one campaign's plays are never counted under another;
+/// - an entry keeps one `client_event_id` for life and is sealed the moment
+///   it is offered to the backend: later plays start a new entry, so a retry
+///   after a lost reply is the same message and is stored once;
 /// - queued in a file in the app's data folder (survives restarts and app
 ///   updates), entries older than 30 days dropped;
 /// - sent over REST (`POST v1/player/content-proof-of-play`) every 5 minutes,
@@ -47,7 +52,20 @@ class ContentProofOfPlay {
   static const maxBatch = 200;
   static const _maxAge = Duration(days: 30);
   static const sendEvery = Duration(minutes: 5);
-  static const _validReasons = {'scheduled', 'trigger', 'geofence', 'fallback'};
+  static const validReasons = {
+    'scheduled',
+    'trigger',
+    'interactivity',
+    'on_demand',
+    'api',
+    'geofence',
+    'fallback',
+  };
+  static const _maxPlayCount = 10000;
+
+  /// Marks entries written by this version; older entries are treated as
+  /// sealed (the old build may already have sent them).
+  static const _version = 3;
 
   final Future<Directory> Function() _storageDir;
   final Future<http.Response> Function(Uri url, String body) _post;
@@ -71,10 +89,11 @@ class ContentProofOfPlay {
     unawaited(_load());
   }
 
-  /// One play of a library image or video.
+  /// One play of a library item or a web app / Photo Wall.
   ///
-  /// [itemId] is the media item's `item_id`; nothing is recorded without it
-  /// (web apps, compositions as a whole, text and ads have none).
+  /// [itemId] is the item's `item_id` (or the web app instance id with
+  /// [entityType] `web_app`); nothing is recorded without it. [playedAt] is
+  /// when the play started (now when not given).
   Future<void> record({
     required String? itemId,
     required String status,
@@ -84,6 +103,9 @@ class ContentProofOfPlay {
     String? errorMessage,
     int? zoneId,
     String? campaignId,
+    String? entityType,
+    String? sourcePlaylistId,
+    DateTime? playedAt,
   }) async {
     final id = itemId?.trim() ?? '';
     if (id.isEmpty) return;
@@ -91,48 +113,75 @@ class ContentProofOfPlay {
       return;
     }
     await _load();
-    final now = _clock().toUtc();
+    final at = (playedAt ?? _clock()).toUtc();
     // A clock that has not been set yet would file the play under 1970.
-    if (now.year < 2020) return;
-    final day = now.toIso8601String().substring(0, 10);
-    final playbackReason = _validReasons.contains(reason) ? reason : 'scheduled';
+    if (at.year < 2020) return;
+    final day = at.toIso8601String().substring(0, 10);
+    final playbackReason = validReasons.contains(reason) ? reason : 'scheduled';
     final playSeconds = seconds.isFinite && seconds > 0 ? seconds : 0.0;
+    final campaign =
+        campaignId != null && campaignId.trim().isNotEmpty ? campaignId.trim() : null;
+    final playlist = sourcePlaylistId != null && sourcePlaylistId.trim().isNotEmpty
+        ? sourcePlaylistId.trim()
+        : null;
+    final kind = entityType == 'web_app' ? 'web_app' : null;
+    final error = status == 'failed' && errorMessage != null && errorMessage.isNotEmpty
+        ? (errorMessage.length > 200 ? errorMessage.substring(0, 200) : errorMessage)
+        : null;
+    final pct = status == 'partial' && completionPercent != null
+        ? completionPercent.clamp(1, 99)
+        : null;
 
     final existing = _queue.where((e) =>
+        e['_sealed'] != true &&
+        e['_inFlight'] != true &&
         e['content_id'] == id &&
         e['_day'] == day &&
         e['status'] == status &&
         e['playback_reason'] == playbackReason &&
-        e['_inFlight'] != true);
+        e['campaign_id'] == campaign &&
+        e['source_playlist_id'] == playlist &&
+        e['entity_type'] == kind &&
+        e['error_message'] == error &&
+        (e['play_count'] as int) < _maxPlayCount);
+    final iso = at.toIso8601String();
     if (existing.isNotEmpty) {
+      // Never sent yet (unsealed): the same id stays.
       final entry = existing.first;
-      entry['play_count'] = (entry['play_count'] as int) + 1;
+      final count = (entry['play_count'] as int) + 1;
+      entry['play_count'] = count;
       entry['playback_time'] =
           _round((entry['playback_time'] as num).toDouble() + playSeconds);
-      entry['played_at'] = now.toIso8601String();
-      // Changed after it was built: a new id, so the backend cannot skip it
-      // as a duplicate of an older version it may already have.
-      entry['client_event_id'] = _uuidV4();
-      if (completionPercent != null) entry['completion_percent'] = completionPercent;
-      if (errorMessage != null) entry['error_message'] = errorMessage;
+      // The latest play's start.
+      if (iso.compareTo('${entry['played_at']}') > 0) entry['played_at'] = iso;
+      if (zoneId != null) entry['zone_id'] = zoneId;
+      if (pct != null) {
+        final sum = ((entry['_pctSum'] as num?) ??
+                    (entry['completion_percent'] as num?) ??
+                    0)
+                .toDouble() +
+            pct;
+        entry['_pctSum'] = sum;
+        entry['completion_percent'] = (sum / count).round().clamp(1, 99);
+      }
     } else {
       _queue.add({
         'content_id': id,
         'play_count': 1,
         'playback_time': _round(playSeconds),
-        'played_at': now.toIso8601String(),
+        'played_at': iso,
         'status': status,
         'playback_reason': playbackReason,
         'client_event_id': _uuidV4(),
-        if (completionPercent != null)
-          'completion_percent': completionPercent.clamp(0, 100),
-        if (errorMessage != null && errorMessage.isNotEmpty)
-          'error_message': errorMessage.length > 200
-              ? errorMessage.substring(0, 200)
-              : errorMessage,
+        if (pct != null) 'completion_percent': pct,
+        if (error != null) 'error_message': error,
         if (zoneId != null) 'zone_id': zoneId,
-        if (campaignId != null && campaignId.isNotEmpty) 'campaign_id': campaignId,
+        if (campaign != null) 'campaign_id': campaign,
+        if (playlist != null) 'source_playlist_id': playlist,
+        if (kind != null) 'entity_type': kind,
+        if (pct != null) '_pctSum': pct,
         '_day': day,
+        '_v': _version,
       });
     }
     await _save();
@@ -150,9 +199,14 @@ class ContentProofOfPlay {
       _dropOld();
       final batch = _queue.take(maxBatch).toList();
       if (batch.isEmpty) return;
+      // Sealed before it leaves: whatever happens to the reply, these
+      // entries never take another play, so a retry after a lost reply is
+      // the same message, which the backend stores once.
       for (final e in batch) {
         e['_inFlight'] = true;
+        e['_sealed'] = true;
       }
+      await _save();
       final contents = batch.map(_wireEntry).toList();
       final key = await popKey?.key(code);
       final String body;
@@ -168,7 +222,8 @@ class ContentProofOfPlay {
           'signature': PopSigning.sign(key, ts, code, contentsJson),
         });
       } else {
-        body = jsonEncode({'player_code': code, 'contents': contents});
+        body = jsonEncode(
+            {'player_code': code, 'sender': 'windows', 'contents': contents});
       }
       http.Response response;
       try {
@@ -210,7 +265,9 @@ class ContentProofOfPlay {
         if (error == null || error.isEmpty) {
           _queue.remove(batch[i]);
         } else if (error.contains('Content not found') ||
-            error.contains('content_id is required')) {
+            error.contains('content_id is required') ||
+            error.contains('Web app or Photo Wall not found') ||
+            error.contains('is not supported')) {
           _log('dropped ${batch[i]['content_id']}: $error');
           _queue.remove(batch[i]);
         }
@@ -219,9 +276,12 @@ class ContentProofOfPlay {
       return;
     }
     if (status == 401) {
-      // bad_signature / signature_required: keep the plays, check the key.
-      popKey?.recheck();
-      _log('signature refused (HTTP 401); kept, key re-checked');
+      // bad_signature / signature_required: keep the plays, check the key
+      // (bad_signature drops it: the CMS reset it).
+      final reason = decoded is Map ? decoded['code']?.toString() : null;
+      final keys = popKey;
+      if (keys != null) unawaited(keys.rejected(reason));
+      _log('signature refused (HTTP 401${reason == null ? '' : ', $reason'}); kept, key re-checked');
       return;
     }
     if (status == 400) {
@@ -281,6 +341,9 @@ class ContentProofOfPlay {
         for (final e in data) {
           if (e is Map && e['content_id'] is String) {
             final entry = Map<String, dynamic>.from(e)..remove('_inFlight');
+            // Written by an older build, which may already have sent it:
+            // never add to it (it is sent as it is).
+            if (entry['_v'] == null) entry['_sealed'] = true;
             _queue.add(entry);
           }
         }

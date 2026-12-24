@@ -18,6 +18,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:digital_signage/services/kiosk_campaign.dart' show KioskCampaignService;
 import 'package:digital_signage/services/kiosk_video_pause.dart';
 import 'package:digital_signage/services/content_pop.dart';
+import 'package:digital_signage/services/play_rules.dart';
 import 'package:digital_signage/services/app_sdk.dart';
 import 'package:digital_signage/services/data_feed_binding.dart';
 import 'package:digital_signage/widgets/feed_bound.dart';
@@ -909,12 +910,67 @@ bool sameMediaItems(List<MediaItem> a, List<MediaItem> b) {
   return true;
 }
 
-/// An image or video being counted for content proof of play.
+/// A library item or web app being counted for content proof of play.
 class _ContentPlay {
-  _ContentPlay(this.media, this.startedAt, this.expectedSeconds);
+  _ContentPlay({
+    required this.media,
+    required this.target,
+    required this.startedAt,
+    required this.expectedSeconds,
+    required this.isVideo,
+    required this.single,
+    required this.itemSeconds,
+    required this.reason,
+    bool? started,
+  }) : started = started ?? !isVideo;
   final MediaItem media;
+  final PopTarget target;
   final DateTime startedAt;
-  final int expectedSeconds;
+
+  /// One play's full length (null = a 300 s always-on slice).
+  final int? expectedSeconds;
+  final bool isVideo;
+
+  /// Alone in its zone (stays up; counted per turn, showing or slice).
+  final bool single;
+  final int? itemSeconds;
+  final String reason;
+
+  /// A video has shown frames (images and web apps: from the start). A
+  /// video that never started and reported an error is a failed play, not
+  /// a completed one, whatever ended it.
+  bool started;
+
+  /// The last error the video reported (`video_error: ...`).
+  String? videoError;
+
+  _ContentPlay restarted() => _ContentPlay(
+        media: media,
+        target: target,
+        startedAt: DateTime.now(),
+        expectedSeconds: expectedSeconds,
+        isVideo: isVideo,
+        single: single,
+        itemSeconds: itemSeconds,
+        reason: reason,
+        started: started,
+      );
+}
+
+/// Short failure detail for error_message (`<code>: <detail>`). Paths and
+/// URLs are cut to their file name: the CMS never sees this PC's folders.
+String _failDetail(Object? error) {
+  var text = (error ?? '').toString().split('\n').first.trim();
+  text = text.replaceAllMapped(
+      RegExp(r"""(?:[A-Za-z]:[\\/]|file:/+|https?://|/)[^\s"']*"""),
+      (m) => _fileBaseName(m.group(0)!));
+  return text.length > 120 ? text.substring(0, 120) : text;
+}
+
+String _fileBaseName(String path) {
+  final clean = path.split('?').first.split('#').first;
+  final parts = clean.split(RegExp(r'[\\/]'));
+  return parts.isEmpty ? clean : parts.last;
 }
 
 /// The CMS animation on a composition object. Each object is one zone with
@@ -1023,6 +1079,10 @@ class VideoPlaylistWidget extends StatefulWidget {
   // device resolution differs from the composition's design canvas.
   final double fontScale;
 
+  /// A layout's zones inside one item of a zone with several items: that
+  /// item's time on screen is their turn (proof of play), not the loop's.
+  final int? parentSlotSeconds;
+
   const VideoPlaylistWidget({
     super.key,
     required this.zoneId,
@@ -1034,6 +1094,7 @@ class VideoPlaylistWidget extends StatefulWidget {
     required this.coordinateBaseWidth,
     required this.coordinateBaseHeight,
     this.fontScale = 1.0,
+    this.parentSlotSeconds,
   });
 
   @override
@@ -1052,10 +1113,39 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
   /// before looking again instead of spinning.
   int _skipsInARow = 0;
 
-  // Content proof of play: the image/video on screen now, and the timer that
-  // counts a single-item zone's plays (such a zone never moves on).
+  // Content proof of play (contract v3): the item on screen now, and the
+  // timer that closes an always-on or repeating single item's plays (such a
+  // zone never moves on).
   _ContentPlay? _contentPlay;
   Timer? _contentPopTimer;
+
+  /// A video alone in its zone ended and is restarting: the restart goes on
+  /// counting the same showing (its CMS time, or a 300 s slice), as Android
+  /// does, instead of one play per loop of the file.
+  bool _continuePlay = false;
+
+  /// The zone's video shows frames (a play started while it already runs,
+  /// after a trigger or kiosk uncovers it, starts as shown).
+  bool _videoShowing = false;
+
+  /// The video widget the flag above is about (its key): the same video
+  /// starting again keeps its widget, which does not report "started" again.
+  String? _videoShowingKey;
+
+  /// The turn this zone's plays are measured against: the loop's current
+  /// turn, the trigger's, or its parent item's slot.
+  PlayTurn? _turn;
+  PlayTurn? _slotTurn;
+
+  /// Covered (a kiosk or trigger content over the loop, a minimised
+  /// window): nothing is counted; the item on screen when it was covered is
+  /// counted again from when it is seen again.
+  bool _covered = false;
+  MediaItem? _coveredMedia;
+  int _coveredSeconds = 0;
+
+  /// The item that already failed in this showing: reported once.
+  MediaItem? _failedShowing;
 
   // For web apps' playbackInfo: when the current item started, its length.
   DateTime _itemStartedAt = DateTime.now();
@@ -1141,10 +1231,27 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
   bool _adProofReported = false;
   String? _adPlaybackSessionKey;
 
+  // The ad slot on screen now (proof of play): when it started (sent as
+  // played_at), its length, for a partial play when it is cut short.
+  DateTime? _adStartedAt;
+  int _adSeconds = 0;
+  MediaItem? _adShowing;
+
   @override
   void initState() {
     super.initState();
     KioskCampaignService.instance.addListener(_onKioskChanged);
+    PlayTurns.instance.addListener(_onPlayTurnsChanged);
+    WindowVisibility.instance.addListener(_onCoverageChanged);
+    if (widget.parentSlotSeconds != null) {
+      _slotTurn = PlayTurn(
+        campaignId: widget.campaignId,
+        seconds: widget.parentSlotSeconds,
+        reason: PlayTurns.instance.main?.reason,
+      );
+    }
+    _turn = _currentTurn();
+    _covered = _isCovered();
     _timer = Timer(Duration.zero, () {});
     _startRestrictionCheckTimer();
     _initializeNextMedia();
@@ -1206,6 +1313,9 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
   }
 
   void _stopMedia() {
+    // Hidden by its schedule: the play on screen ends here.
+    _cutContentPlay();
+    _cutAdPlay();
     _timer?.cancel();
     _videoController?.pause();
     _videoController?.removeListener(_checkVideoPlaybackDuration);
@@ -1244,6 +1354,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
   /// resumes when the kiosk ends (only if it was paused for the kiosk).
   bool _pausedForKiosk = false;
   void _onKioskChanged() {
+    _onCoverageChanged();
     final controller = _videoController;
     if (controller == null || !controller.value.isInitialized) return;
     if (KioskCampaignService.instance.showing) {
@@ -1414,6 +1525,11 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
                 coordinateBaseWidth: nestedCoordinateBaseWidth,
                 coordinateBaseHeight: nestedCoordinateBaseHeight,
                 fontScale: fontScale,
+                // In a zone with several items the layout is up for its
+                // item's time, which is then its elements' turn.
+                parentSlotSeconds: widget.mediaItems.length > 1
+                    ? _itemSeconds
+                    : widget.parentSlotSeconds,
               );
 
               return Positioned(
@@ -1470,8 +1586,11 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
     final adSessionKey = currentMedia.isAd
         ? '${currentMedia.id}|${currentMedia.adCreativeUrl}'
         : '';
-    if (adSessionKey.isEmpty || adSessionKey != _adPlaybackSessionKey) {
+    // Every showing is its own play, the same ad again in the next loop too
+    // (a zone holding one ad slot used to report only its first play).
+    if (adSessionKey.isEmpty || adSessionKey != _adPlaybackSessionKey || currentMedia.isAd) {
       _adProofReported = false;
+      if (currentMedia.isAd) _adPlaybackSessionKey = null;
     }
 
     if (currentMedia.isAd) {
@@ -1650,90 +1769,263 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
     return int.tryParse(parts.last) ?? int.tryParse(widget.zoneId) ?? 0;
   }
 
-  /// Starts counting [media] for content proof of play, when it is a library
-  /// image or video (it has an `item_id`).
+  bool get _isTrigger => widget.zoneId.startsWith('interactivity_');
+
+  /// Trigger plays are filed under the interactivity (as Android).
+  String? get _popCampaignId => _isTrigger
+      ? TriggerPlays.interactivityIdFrom(widget.campaignId)
+      : widget.campaignId;
+
+  String get _playReason {
+    if (_isTrigger) return PlayTurns.instance.trigger?.reason ?? 'interactivity';
+    return _turn?.reason ?? 'scheduled';
+  }
+
+  PlayTurn? _currentTurn() {
+    if (_isTrigger) return PlayTurns.instance.trigger;
+    if (_slotTurn != null) return _slotTurn;
+    final main = PlayTurns.instance.main;
+    return main != null && main.campaignId == widget.campaignId ? main : null;
+  }
+
+  /// Nothing of this zone is seen: the window is minimised, or (the loop
+  /// only) a kiosk or trigger content covers it. Trigger content is drawn
+  /// over a kiosk, so it is never covered by one.
+  bool _isCovered() {
+    if (WindowVisibility.instance.minimised) return true;
+    if (_isTrigger) return false;
+    if (KioskCampaignService.instance.showing) return true;
+    return PlayTurns.instance.triggerShowing;
+  }
+
+  void _onCoverageChanged() {
+    if (_isDisposed) return;
+    final covered = _isCovered();
+    if (covered == _covered) return;
+    _covered = covered;
+    if (covered) {
+      final play = _contentPlay;
+      if (play != null) {
+        _coveredMedia = play.media;
+        _coveredSeconds = play.itemSeconds ?? 0;
+      }
+      _cutContentPlay();
+      _cutAdPlay();
+    } else {
+      final media = _coveredMedia;
+      _coveredMedia = null;
+      if (media != null && !identical(_failedShowing, media)) {
+        final target = PopTarget.of(media, widget.campaignId);
+        if (target != null) _startContentPlay(media, target, _coveredSeconds);
+      }
+    }
+  }
+
+  /// The loop moved on. A zone that stays up (the same campaign again) closes
+  /// a single item's play at its turn's end and counts the next one under the
+  /// new turn; trigger content and covering are re-checked.
+  void _onPlayTurnsChanged() {
+    if (_isDisposed) return;
+    if (!_isTrigger && _slotTurn == null) {
+      final main = PlayTurns.instance.main;
+      if (main != null && main.campaignId == widget.campaignId && !identical(main, _turn)) {
+        final old = _turn;
+        _turn = main;
+        final play = _contentPlay;
+        if (play != null && play.single && !(old?.seconds == null && main.seconds == null)) {
+          _cutContentPlay(ending: old?.seconds != null ? 'turn_over' : 'cut');
+          _startContentPlay(play.media, play.target, play.itemSeconds ?? 0);
+        }
+      }
+    }
+    _onCoverageChanged();
+  }
+
+  /// Starts counting [media] for content proof of play: a library item
+  /// (`item_id`) or a web app / Photo Wall, also on a layout canvas.
   void _beginContentPlay(MediaItem media, int seconds) {
-    _finishContentPlay();
-    _contentPopTimer?.cancel();
-    _contentPopTimer = null;
-    final type = (media.mediaType ?? '').toLowerCase();
-    if (media.isAd ||
-        _isNestedCampaign(media) ||
-        media.itemId == null ||
-        !(type.startsWith('image') || type.startsWith('video'))) {
+    if (_continuePlay) {
+      _continuePlay = false;
+      final play = _contentPlay;
+      final target = PopTarget.of(media, widget.campaignId);
+      if (play != null && target != null && play.target.contentId == target.contentId) return;
+    }
+    _cutContentPlay();
+    _failedShowing = null;
+    _coveredMedia = null;
+    final widgetKey = '${media.id ?? ''}_$_currentMediaIndex';
+    if (widgetKey != _videoShowingKey) {
+      _videoShowing = false;
+      _videoShowingKey = widgetKey;
+    }
+    if (_isNestedCampaign(media)) return;
+    final target = PopTarget.of(media, widget.campaignId);
+    if (target == null) return;
+    if (_covered) {
+      // Not seen now: counted from when it is uncovered.
+      _coveredMedia = media;
+      _coveredSeconds = seconds;
       return;
     }
-    final expected = seconds > 0 ? seconds : kDefaultItemSeconds;
-    _contentPlay = _ContentPlay(media, DateTime.now(), expected);
-    if (widget.mediaItems.length <= 1) {
-      // One item: it stays on screen, so a play is counted each time its
-      // duration has passed (a looping video counts once per loop).
-      _contentPopTimer = Timer.periodic(Duration(seconds: expected), (_) {
+    _startContentPlay(media, target, seconds);
+  }
+
+  void _startContentPlay(MediaItem media, PopTarget target, int seconds) {
+    _contentPopTimer?.cancel();
+    _contentPopTimer = null;
+    _turn = _currentTurn();
+    final single = widget.mediaItems.length <= 1;
+    final isVideo = PlayRules.isVideoItem(media);
+    final itemSeconds = seconds > 0 ? seconds : null;
+    int? expected;
+    int? slice;
+    if (single) {
+      final timing = PlayRules.singleItemTiming(itemSeconds, _turn?.seconds);
+      expected = timing.expectedSeconds;
+      // Videos too: a lone video restarts by itself, and those restarts
+      // continue the same showing (see _onMediaEnd).
+      slice = timing.sliceSeconds;
+    } else {
+      expected = itemSeconds ?? kDefaultItemSeconds;
+    }
+    _contentPlay = _ContentPlay(
+      media: media,
+      target: target,
+      startedAt: DateTime.now(),
+      expectedSeconds: expected,
+      isVideo: isVideo,
+      single: single,
+      itemSeconds: itemSeconds,
+      reason: _playReason,
+      started: !isVideo || _videoShowing,
+    );
+    if (slice != null) {
+      _contentPopTimer = Timer.periodic(Duration(seconds: slice), (_) {
         final play = _contentPlay;
         if (play == null || _isDisposed) return;
-        _finishContentPlay();
-        _contentPlay = _ContentPlay(play.media, DateTime.now(), play.expectedSeconds);
+        _finishContentPlay(ending: 'natural');
+        _contentPlay = play.restarted();
       });
     }
   }
 
-  /// Ends the current play: `completed` once 90% of its time was on screen,
-  /// otherwise `partial`. Under a second on screen is not a play.
-  void _finishContentPlay() {
+  /// Ends the current play and stops its slice timer.
+  void _cutContentPlay({String ending = 'cut'}) {
+    _continuePlay = false;
+    _contentPopTimer?.cancel();
+    _contentPopTimer = null;
+    _finishContentPlay(ending: ending);
+  }
+
+  /// Ends the current play by the contract's rules: `natural` (its own time
+  /// ran out) is completed; `turn_over` within 3 s of its turn's end is
+  /// completed; otherwise partial with its percent, and nothing under 1 s
+  /// (2 s for a video).
+  void _finishContentPlay({String ending = 'cut'}) {
     final play = _contentPlay;
     _contentPlay = null;
     if (play == null) return;
-    final shown =
-        DateTime.now().difference(play.startedAt).inMilliseconds / 1000.0;
-    if (shown < 1) return;
-    final complete = shown >= play.expectedSeconds * 0.9;
-    unawaited(ContentProofOfPlay.instance.record(
-      itemId: play.media.itemId,
-      status: complete ? 'completed' : 'partial',
-      seconds: shown,
-      completionPercent: complete
-          ? null
-          : (shown * 100 / play.expectedSeconds).round().clamp(0, 99),
-      reason: _contentPlayReason,
-      zoneId: _parseZoneId(),
-      campaignId: widget.campaignId,
-    ));
-  }
-
-  /// An image or video that should have played but could not be loaded.
-  void _failContentPlay(MediaItem media, String error) {
-    if (identical(_contentPlay?.media, media)) _contentPlay = null;
-    final type = (media.mediaType ?? '').toLowerCase();
-    if (media.isAd ||
-        media.itemId == null ||
-        !(type.startsWith('image') || type.startsWith('video'))) {
+    final error = play.videoError;
+    if (!play.started && error != null) {
+      // It never showed a frame: failed, once per showing.
+      if (identical(_failedShowing, play.media)) return;
+      _failedShowing = play.media;
+      _recordPlay(play.media, play.target, play.startedAt, play.reason,
+          status: 'failed', seconds: 0, error: error);
       return;
     }
+    final elapsedMs = DateTime.now().difference(play.startedAt).inMilliseconds;
+    // Skips and items with nothing to show end at once: never a play.
+    final how = ending == 'natural' && elapsedMs < PlayRules.minShownMs ? 'cut' : ending;
+    final outcome = PlayRules.decide(
+      ending: how,
+      elapsedMs: elapsedMs,
+      expectedSeconds: play.expectedSeconds,
+      isVideo: play.isVideo,
+    );
+    if (outcome == null) return;
+    _recordPlay(play.media, play.target, play.startedAt, play.reason,
+        status: outcome.status,
+        seconds: elapsedMs / 1000.0,
+        percent: outcome.percent);
+  }
+
+  void _recordPlay(MediaItem media, PopTarget target, DateTime startedAt, String reason,
+      {required String status, required double seconds, int? percent, String? error}) {
+    debug.debugLog(
+        'pop',
+        '$status ${target.contentId}${target.entityType == null ? '' : ' web_app'} '
+            '${seconds.round()}s${percent == null ? '' : ' $percent%'} $reason'
+            '${error == null ? '' : ' $error'} zone=${widget.zoneId}');
     unawaited(ContentProofOfPlay.instance.record(
-      itemId: media.itemId,
-      status: 'failed',
-      seconds: 0,
+      itemId: target.contentId,
+      entityType: target.entityType,
+      status: status,
+      seconds: seconds,
+      completionPercent: percent,
       errorMessage: error,
-      reason: _contentPlayReason,
+      reason: reason,
       zoneId: _parseZoneId(),
-      campaignId: widget.campaignId,
+      campaignId: _popCampaignId,
+      sourcePlaylistId: media.sourcePlaylistId,
+      playedAt: startedAt,
     ));
   }
 
-  String get _contentPlayReason =>
-      widget.zoneId.startsWith('interactivity_') ? 'trigger' : 'scheduled';
+  /// An item that should have played but could not (`<code>: <detail>`),
+  /// once per showing; the play on screen for it is dropped.
+  void _failContentPlay(MediaItem media, String reason) {
+    if (identical(_failedShowing, media)) return;
+    final target = PopTarget.of(media, widget.campaignId);
+    final play = _contentPlay;
+    if (play != null &&
+        (identical(play.media, media) ||
+            (target != null && play.target.contentId == target.contentId))) {
+      _contentPlay = null;
+      _contentPopTimer?.cancel();
+      _contentPopTimer = null;
+    }
+    if (target == null || _covered) return;
+    _failedShowing = media;
+    _recordPlay(media, target, play?.startedAt ?? DateTime.now(), play?.reason ?? _playReason,
+        status: 'failed', seconds: 0, error: reason);
+  }
+
+  /// The video on screen shows frames.
+  void _onVideoStarted() {
+    _videoShowing = true;
+    final play = _contentPlay;
+    if (play == null || !play.isVideo) return;
+    play.started = true;
+    play.videoError = null;
+  }
+
+  /// The video on screen reported an error (it may still recover on a
+  /// retry). Kept so a video that never starts is reported as failed.
+  void _onVideoError(String reason) {
+    final play = _contentPlay;
+    if (play == null || !play.isVideo || play.started) return;
+    play.videoError = reason;
+  }
+
+  /// A media widget could not show its item: a failed content play, and a
+  /// failed ad play when it is an ad's creative.
+  void _onLoadFailed(MediaItem source, String reason) {
+    _failContentPlay(source, reason);
+    _sendAdProofOfPlay(
+      source,
+      status: 'failed',
+      errorMessage: 'creative_load_error',
+    );
+  }
 
   Future<void> _sendAdProofOfPlay(
     MediaItem adMedia, {
     required String status,
     int? completionPercent,
     String? errorMessage,
+    int? shownSeconds,
   }) async {
-    // Every load failure in this widget is reported through here; for a
-    // library image or video it is also a failed content play.
-    if (status == 'failed' && errorMessage == 'creative_load_error') {
-      _failContentPlay(adMedia, 'could not load ${adMedia.mediaType ?? 'media'}');
-    }
     if (!adMedia.isAd) return;
 
     // W17: both terminal outcomes ('completed' and 'failed') must be
@@ -1749,9 +2041,17 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
     if (_adProofReported) return;
     _adProofReported = true;
 
-    final mqttViewModel = Provider.of<MqttViewModel>(context, listen: false);
+    // Cached: this also runs while the zone is being disposed.
+    final mqttViewModel =
+        _mqttViewModel ?? Provider.of<MqttViewModel>(context, listen: false);
     final settings = adMedia.settings;
     final zoneId = _parseZoneId();
+    // played_at is when the ad started (contract v3).
+    final playedAt =
+        identical(adMedia, _adShowing) || status != 'failed' ? _adStartedAt : null;
+    // Reported: this showing is over (a later cut must not report it again
+    // once the zone has moved on and reset the flag above).
+    if (identical(adMedia, _adShowing)) _adShowing = null;
 
     final request = adMedia.toProofOfPlayRequest(
       playerCode: mqttViewModel.playerCode,
@@ -1760,6 +2060,8 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
       status: status,
       completionPercent: completionPercent,
       errorMessage: errorMessage,
+      playedAt: playedAt,
+      shownSeconds: shownSeconds,
     );
 
     print(
@@ -1797,7 +2099,40 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         '[AdPoP] Ad slot session started: id=${adMedia.id}, '
         'zone=${widget.zoneId}, duration=${durationSeconds}s '
         '(proof-of-play on completion only)');
+    _adStartedAt = DateTime.now();
+    _adSeconds = durationSeconds;
+    _adShowing = adMedia;
+    // Not seen (a kiosk or trigger content over the loop, a minimised
+    // window): not a play.
+    if (_covered) _adProofReported = true;
     _startMediaLoop(durationSeconds.toString(), adMedia);
+  }
+
+  /// The ad on screen is taken off before its slot ended (covered, a
+  /// republish, the loop moved on): partial with its percent, nothing under
+  /// 1 s (2 s for a video).
+  void _cutAdPlay() {
+    final media = _adShowing;
+    final started = _adStartedAt;
+    _adShowing = null;
+    if (media == null || started == null || _adProofReported) return;
+    final elapsedMs = DateTime.now().difference(started).inMilliseconds;
+    final outcome = PlayRules.decide(
+      ending: 'cut',
+      elapsedMs: elapsedMs,
+      expectedSeconds: _adSeconds > 0 ? _adSeconds : null,
+      isVideo: PlayRules.isVideoItem(media.playbackMedia),
+    );
+    if (outcome == null) {
+      _adProofReported = true;
+      return;
+    }
+    unawaited(_sendAdProofOfPlay(
+      media,
+      status: outcome.status,
+      completionPercent: outcome.percent ?? 100,
+      shownSeconds: outcome.status == 'partial' ? (elapsedMs ~/ 1000 < 1 ? 1 : elapsedMs ~/ 1000) : null,
+    ));
   }
 
   int _effectiveMediaDurationSeconds(MediaItem media) {
@@ -2145,7 +2480,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
   /// skipped in a row does the zone wait [delay] (blank) before looking again.
   void _skipMediaAfterDelay({Duration delay = const Duration(seconds: 3)}) {
     _timer?.cancel();
-    _finishContentPlay();
+    _cutContentPlay();
     _skippedIndex = _currentMediaIndex;
     _skipsInARow++;
     final wait = _skipsInARow >= widget.mediaItems.length ? delay : Duration.zero;
@@ -2157,7 +2492,15 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
 
   void _onMediaEnd() {
     _timer?.cancel();
-    _finishContentPlay();
+    final play = _contentPlay;
+    if (play != null && play.single && play.isVideo && play.started && widget.mediaItems.length <= 1) {
+      // A lone video reached its end and starts again: the same showing
+      // goes on (closed by its slice timer or its turn's end).
+      _continuePlay = true;
+    } else {
+      // Its own time ran out (or the video ended): a completed play.
+      _cutContentPlay(ending: 'natural');
+    }
 
     if (_videoController != null) {
       _videoController!.removeListener(_checkVideoPlaybackDuration);
@@ -2262,10 +2605,13 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         'campaignId=${widget.campaignId ?? "N/A"} mediaIndex=$_currentMediaIndex '
         'hadVideoController=${_videoController != null}');
     _isDisposed = true;
-    // Cut short by a campaign change, a trigger, a schedule end...
-    _finishContentPlay();
-    _contentPopTimer?.cancel();
+    // Taken down: at its turn's end (the loop moved on, the trigger ended)
+    // or cut short (a republish, a schedule end...).
+    _cutContentPlay(ending: PlayRules.endingAtTeardown(DateTime.now(), _turn?.endsAt));
+    _cutAdPlay();
     KioskCampaignService.instance.removeListener(_onKioskChanged);
+    PlayTurns.instance.removeListener(_onPlayTurnsChanged);
+    WindowVisibility.instance.removeListener(_onCoverageChanged);
     _timer?.cancel();
     _restrictionCheckTimer?.cancel();
     _videoController?.removeListener(_checkVideoPlaybackDuration);
@@ -2847,11 +3193,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         // W17: adSource is the pre-resolution ad-slot media when this
         // creative belongs to one; _sendAdProofOfPlay no-ops on its own for
         // non-ad media, so this is safe to pass unconditionally.
-        onLoadFailed: () => _sendAdProofOfPlay(
-          adSource,
-          status: 'failed',
-          errorMessage: 'creative_load_error',
-        ),
+        onLoadFailed: (reason) => _onLoadFailed(adSource, reason),
       ));
     }
 
@@ -2870,11 +3212,9 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         },
         transitionType: media.settings?.transition ?? 'none',
         volume: (media.settings?.volume ?? 100) / 100.0,
-        onLoadFailed: () => _sendAdProofOfPlay(
-          adSource,
-          status: 'failed',
-          errorMessage: 'creative_load_error',
-        ),
+        onLoadFailed: (reason) => _onLoadFailed(adSource, reason),
+        onStarted: _onVideoStarted,
+        onStreamError: _onVideoError,
       );
     }
 
@@ -2919,11 +3259,9 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
           },
           transitionType: media.settings?.transition ?? 'none',
           volume: (media.settings?.volume ?? 100) / 100.0,
-          onLoadFailed: () => _sendAdProofOfPlay(
-            adSource,
-            status: 'failed',
-            errorMessage: 'creative_load_error',
-          ),
+          onLoadFailed: (reason) => _onLoadFailed(adSource, reason),
+          onStarted: _onVideoStarted,
+          onStreamError: _onVideoError,
         );
       } else {
         // Treat as image
@@ -2932,11 +3270,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
           filePath: mediaUrl,
           onImageEnd: _onMediaEnd,
           transitionType: media.settings?.transition ?? 'none',
-          onLoadFailed: () => _sendAdProofOfPlay(
-            adSource,
-            status: 'failed',
-            errorMessage: 'creative_load_error',
-          ),
+          onLoadFailed: (reason) => _onLoadFailed(adSource, reason),
         );
       }
     }
@@ -2954,11 +3288,9 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         },
         transitionType: media.settings?.transition ?? 'none',
         volume: (media.settings?.volume ?? 100) / 100.0,
-        onLoadFailed: () => _sendAdProofOfPlay(
-          adSource,
-          status: 'failed',
-          errorMessage: 'creative_load_error',
-        ),
+        onLoadFailed: (reason) => _onLoadFailed(adSource, reason),
+        onStarted: _onVideoStarted,
+        onStreamError: _onVideoError,
       );
     } else if (isWebFile(mediaUrl)) {
       return WBViewWidget(
@@ -2981,11 +3313,7 @@ class _VideoPlaylistWidgetState extends State<VideoPlaylistWidget> {
         filePath: mediaUrl,
         onImageEnd: _onMediaEnd,
         transitionType: media.settings?.transition ?? 'none',
-        onLoadFailed: () => _sendAdProofOfPlay(
-          adSource,
-          status: 'failed',
-          errorMessage: 'creative_load_error',
-        ),
+        onLoadFailed: (reason) => _onLoadFailed(adSource, reason),
       );
     }
   }
@@ -3009,7 +3337,14 @@ class VideoPlayerWidget extends StatefulWidget {
   // Optional: only ad slots (campaign_view.dart's _buildMediaWidget) care
   // about this distinction for proof-of-play; every other caller can ignore
   // it exactly as before.
-  final VoidCallback? onLoadFailed;
+  /// The item could not be shown: `<code>: <detail>` (proof of play).
+  final void Function(String reason)? onLoadFailed;
+
+  /// Frames are showing (once per widget).
+  final VoidCallback? onStarted;
+
+  /// Every playback error, retried or not: `video_error: <detail>`.
+  final void Function(String reason)? onStreamError;
 
   const VideoPlayerWidget({
     super.key,
@@ -3020,6 +3355,8 @@ class VideoPlayerWidget extends StatefulWidget {
     required this.controller,
     this.volume = 1.0,
     this.onLoadFailed,
+    this.onStarted,
+    this.onStreamError,
   });
 
   @override
@@ -3048,6 +3385,12 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
   VideoController get _videoController => widget.controller;
   StreamSubscription<bool>? _completedSub;
   StreamSubscription<String>? _errorSub;
+  StreamSubscription<Duration>? _positionSub;
+
+  /// open() returned for this widget's file (position events from then on
+  /// are this file's).
+  bool _opened = false;
+  bool _startedReported = false;
   bool _hasError = false;
   String? _errorDescription;
   bool _isVideoEnded = false;
@@ -3066,9 +3409,17 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
         widget.onVideoEnd();
       }
     });
+    _positionSub = _player.stream.position.listen((position) {
+      if (!mounted || !_opened || _hasError || _startedReported) return;
+      if (position > const Duration(milliseconds: 300)) {
+        _startedReported = true;
+        widget.onStarted?.call();
+      }
+    });
     _errorSub = _player.stream.error.listen((error) {
       _debugLog("VideoPlayerWidget: ERROR - $error");
       if (!mounted) return;
+      widget.onStreamError?.call('video_error: ${_failDetail(error)}');
       setState(() {
         _hasError = true;
         _errorDescription = error;
@@ -3095,7 +3446,8 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
         Future.delayed(const Duration(seconds: 5), () {
           if (mounted && _hasError && !_isVideoEnded) {
             _isVideoEnded = true;
-            widget.onLoadFailed?.call();
+            widget.onLoadFailed
+                ?.call('video_error: ${_failDetail(_errorDescription ?? 'stream error')}');
             widget.onVideoEnd();
           }
         });
@@ -3161,7 +3513,7 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
           // W17: same reasoning as the open()-failure give-up path above --
           // this creative never played, and nothing previously told the
           // caller at all.
-          widget.onLoadFailed?.call();
+          widget.onLoadFailed?.call('file_missing: ${_fileBaseName(localPath)}');
           return;
         }
       }
@@ -3170,6 +3522,7 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
 
     _debugLog("VideoPlayerWidget: opening path=$resolvedPath");
 
+    _opened = false;
     try {
       _isVideoEnded = false;
       // PlaylistMode.none: play once and let the completed stream fire, so
@@ -3179,6 +3532,7 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
       await _player.setPlaylistMode(PlaylistMode.none);
       await applyConfiguredDecoder(_player);
       await _player.open(Media(resolvedPath), play: false);
+      _opened = true;
       await _player.setVolume(widget.volume.clamp(0.0, 1.0) * 100);
       await _player.play();
       await _kioskPause.afterPlay();
@@ -3206,7 +3560,7 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
         // called from this path either, so an ad slot stuck here silently
         // reported nothing (worse than the original false-'completed' bug --
         // no proof-of-play record at all, not even a failed one).
-        widget.onLoadFailed?.call();
+        widget.onLoadFailed?.call('video_error: ${_failDetail(error)}');
       }
     }
   }
@@ -3289,6 +3643,7 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     // outlive this widget (it gets recreated per media item via its key).
     _completedSub?.cancel();
     _errorSub?.cancel();
+    _positionSub?.cancel();
     _kioskPause.dispose();
     super.dispose();
   }
@@ -3317,7 +3672,8 @@ class ImageWidget extends StatelessWidget {
   // _sendAdProofOfPlay itself is guarded against being called more than
   // once per ad session, so this can be called unconditionally from
   // errorBuilder even if that builder runs more than once.
-  final VoidCallback? onLoadFailed;
+  /// The item could not be shown: `<code>: <detail>` (proof of play).
+  final void Function(String reason)? onLoadFailed;
 
   const ImageWidget({
     super.key,
@@ -3361,8 +3717,8 @@ class ImageWidget extends StatelessWidget {
       imageChild = Image.memory(
         bytes,
         fit: BoxFit.fill,
-        errorBuilder: (_, __, ___) {
-          onLoadFailed?.call();
+        errorBuilder: (_, error, ___) {
+          onLoadFailed?.call('image_load_failed: embedded image');
           return const Center(
             child: Icon(Icons.broken_image, size: 48, color: Colors.grey),
           );
@@ -3374,8 +3730,8 @@ class ImageWidget extends StatelessWidget {
         fit: BoxFit.fill,
         height: MediaQuery.sizeOf(context).height,
         width: MediaQuery.sizeOf(context).width,
-        errorBuilder: (_, __, ___) {
-          onLoadFailed?.call();
+        errorBuilder: (_, error, ___) {
+          onLoadFailed?.call('image_load_failed: ${_fileBaseName(filePath)}');
           return const Center(
             child: Icon(Icons.broken_image, size: 48, color: Colors.grey),
           );
@@ -3387,8 +3743,8 @@ class ImageWidget extends StatelessWidget {
         fit: BoxFit.fill,
         height: MediaQuery.sizeOf(context).height,
         width: MediaQuery.sizeOf(context).width,
-        errorBuilder: (_, __, ___) {
-          onLoadFailed?.call();
+        errorBuilder: (_, error, ___) {
+          onLoadFailed?.call('image_load_failed: ${_fileBaseName(filePath)}');
           return const Center(
             child: Icon(Icons.broken_image, size: 48, color: Colors.grey),
           );

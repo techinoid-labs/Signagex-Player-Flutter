@@ -122,12 +122,10 @@ class AdProofOfPlayRequest {
     );
   }
 
-  /// Identifies "the same reported play instance" for retry-queue dedup --
-  /// slotTimelineId is the CMS's own per-scheduled-occurrence identifier;
-  /// combined with status, two attempts to report the same outcome for the
-  /// same slot instance collapse to one queued entry instead of piling up
-  /// duplicates on every retry pass.
-  String get dedupKey => '$slotTimelineId|$status';
+  /// Retry-queue dedup: one queued request per play: repeated plays of the same slot while
+  /// offline are separate plays (they used to replace each other, so all but
+  /// the last were lost). The backend stores each client_event_id once.
+  String get dedupKey => clientEventId;
 }
 
 bool isAdMediaType(String? mediaType) {

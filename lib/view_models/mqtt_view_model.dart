@@ -50,6 +50,8 @@ import '../data/api_repository/api_repository.dart';
 import '../services/kiosk_campaign.dart';
 import '../services/content_resend.dart';
 import '../services/content_pop.dart';
+import '../services/play_rules.dart';
+import '../services/pop_signing.dart';
 import '../services/now_playing.dart';
 import '../services/on_demand_state.dart';
 import '../services/player_attributes.dart';
@@ -314,6 +316,20 @@ class MqttViewModel extends ChangeNotifier {
     // 5 minutes and on every reconnect, under this screen's player code.
     ContentProofOfPlay.instance.playerCode = () => _topic;
     ContentProofOfPlay.instance.start();
+    // A lost or restored reporting key is said in the CMS's Device Events.
+    PopKey.instance.deviceLog = (message, type) {
+      if (topic.isEmpty) return;
+      _mqttClientService.publish(
+          topic,
+          jsonEncode({
+            'action': 'player_logs',
+            'log': message,
+            'type': type,
+            'date_time': DateTime.now().toIso8601String(),
+          }));
+    };
+    // Nothing is counted while the window is minimised.
+    WindowVisibility.instance.start();
     unawaited(PlayerAttributes.instance.load());
     unawaited(_restoreContentUpdateInterval());
     unawaited(AdPlayCounter.instance.load());
@@ -2983,11 +2999,13 @@ EOF
   // could cause a real server-side duplicate. That needs a backend-side
   // idempotency contract this player can't unilaterally create.
   static const String _kAdProofOfPlayQueueKey = 'ad_proof_of_play_retry_queue';
-  static const int _kMaxQueuedAdProofOfPlay = 50;
+  static const int _kMaxQueuedAdProofOfPlay = 500;
 
   Future<void> reportAdProofOfPlay(AdProofOfPlayRequest request) async {
-    // Signage under a kiosk campaign is not seen by anyone: not a play.
-    if (kioskCovering) {
+    // Signage under a kiosk campaign is not seen by anyone: not a play. (The
+    // zone already cuts an ad when a kiosk covers it; that partial play, sent
+    // as the kiosk opens, is kept.)
+    if (kioskCovering && request.status == 'completed') {
       _debugLog('[AdPoP] Skipped: a kiosk campaign covers the screen');
       return;
     }
@@ -4786,9 +4804,41 @@ EOF
       _updateIndexForCampain();
       print("Campaign not in schedule, skipping timer setup.");
     } else {
+      final campaigns = campaignModel?.data?.playerCampaigns;
+      if (campaigns != null && _currentIndexOfCapmaign < campaigns.length) {
+        _startPlayTurn(_currentIndexOfCapmaign, duration,
+            _onDemand.isFor(campaigns[_currentIndexOfCapmaign].campaignId));
+      }
       _timerOfCampaign =
           Timer(Duration(seconds: duration), _updateIndexForCampain);
     }
+  }
+
+  /// Proof of play (contract v3): the campaign at [index] starts a turn of
+  /// [seconds]. With nothing else to rotate to (the only playable campaign,
+  /// or an on-demand run until stopped) the screen stays on it, so its turn
+  /// has no length and an item alone in a zone counts in 300 s slices.
+  void _startPlayTurn(int index, int seconds, bool onDemandNow) {
+    final campaigns = campaignModel?.data?.playerCampaigns;
+    if (campaigns == null || index < 0 || index >= campaigns.length) return;
+    final untimed = onDemandNow ? _onDemand.untilStopped : _aloneInRotation(index);
+    PlayTurns.instance.startMain(
+      campaigns[index].campaignId,
+      untimed ? null : seconds,
+      reason: onDemandNow ? 'on_demand' : 'scheduled',
+    );
+  }
+
+  /// No other campaign can take a turn now (paused, out of its schedule, or
+  /// left out by an on-demand run).
+  bool _aloneInRotation(int index) {
+    final campaigns = campaignModel?.data?.playerCampaigns ?? const <Campaign>[];
+    for (var j = 0; j < campaigns.length; j++) {
+      if (j == index) continue;
+      if (!_campaignIsPlayable(campaigns[j])) continue;
+      if (_durationForCampaignAt(j) > 0) return false;
+    }
+    return true;
   }
 
   void publishLogsForPlayList(String name) {
@@ -4896,6 +4946,8 @@ EOF
       final picked = playableCampaigns[eligibleIndex];
       final onDemandNow = _onDemand.isFor(picked.campaignId);
       if (onDemandNow) _onDemand.countPlay();
+      // Proof of play: the turn the zones measure their plays against.
+      _startPlayTurn(eligibleIndex, eligibleDuration, onDemandNow);
       if ((picked.campaignId ?? '').isNotEmpty) {
         _publishNowPlaying(NowPlaying.campaign(
           campaignId: picked.campaignId!,

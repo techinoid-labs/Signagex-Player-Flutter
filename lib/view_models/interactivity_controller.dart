@@ -6,6 +6,7 @@ import 'dart:math' as math;
 import 'package:digital_signage/models/compaign_model.dart'
     show Campaign, CampaignZone, MediaItem, Period, Restriction;
 import 'package:digital_signage/models/intractivity_model.dart';
+import 'package:digital_signage/services/play_rules.dart';
 import 'package:digital_signage/utils/interactivity_hit_test.dart';
 import 'package:digital_signage/utils/time_range_utils.dart';
 
@@ -436,7 +437,9 @@ class InteractivityController {
     log('"${it.name}" fired via $condition '
         '(${it.triggers.length} trigger(s))');
     for (var i = 0; i < it.triggers.length; i++) {
-      _runTrigger(it, i, onTop: onTop && kioskCovering());
+      _runTrigger(it, i,
+          onTop: onTop && kioskCovering(),
+          reason: TriggerPlays.reason(condition));
     }
     return true;
   }
@@ -516,7 +519,8 @@ class InteractivityController {
 
   // -- Actions --
 
-  void _runTrigger(Interactivity it, int index, {bool onTop = false}) {
+  void _runTrigger(Interactivity it, int index,
+      {bool onTop = false, String reason = 'interactivity'}) {
     final trigger = it.triggers[index];
     final label = '${it.name} / ${trigger.triggerType}';
     if (trigger.triggerType == 'stop') {
@@ -524,7 +528,7 @@ class InteractivityController {
       _stopPlayback();
       return;
     }
-    final playback = _playbackFor(it, index, label, onTop: onTop);
+    final playback = _playbackFor(it, index, label, onTop: onTop, reason: reason);
     if (playback == null) return;
     if (trigger.triggerType == 'enqueue') {
       _queue.add(playback);
@@ -535,7 +539,8 @@ class InteractivityController {
     _start(playback);
   }
 
-  _Playback? _playbackFor(Interactivity it, int index, String label, {bool onTop = false}) {
+  _Playback? _playbackFor(Interactivity it, int index, String label,
+      {bool onTop = false, String reason = 'interactivity'}) {
     final campaigns = _prepared['${it.id}#$index'] ?? const <Campaign>[];
     if (campaigns.isEmpty) {
       log('"$label" has no content to show');
@@ -546,6 +551,7 @@ class InteractivityController {
       campaigns: campaigns,
       duration: Duration(seconds: it.triggers[index].duration),
       onTop: onTop,
+      reason: reason,
     );
   }
 
@@ -577,6 +583,9 @@ class InteractivityController {
         : _minDuration(Duration(seconds: _naturalSeconds(campaign)), remaining);
     _activeCampaign = campaign;
     _activeSerial++;
+    // Proof of play: this content's turn and why it plays (the loop under it
+    // is not counted meanwhile).
+    PlayTurns.instance.startTrigger(slot.inSeconds, playback.reason);
     onChanged();
     _playbackTimer = Timer(slot, () {
       playback.index++;
@@ -594,6 +603,7 @@ class InteractivityController {
       _start(_queue.removeAt(0));
       return;
     }
+    PlayTurns.instance.endTrigger();
     onChanged();
   }
 
@@ -604,6 +614,7 @@ class InteractivityController {
     _queue.clear();
     final hadContent = _activeCampaign != null;
     _activeCampaign = null;
+    PlayTurns.instance.endTrigger();
     if (notify && hadContent) onChanged();
   }
 
@@ -645,6 +656,9 @@ class InteractivityController {
       log('"${it.name}" content "${content['name']}" has no zones -- skipped');
       return null;
     }
+    // Library items arrive with their id as `id` only: named as `item_id`
+    // so their plays are reported (as on Android and Chrome).
+    TriggerPlays.nameLibraryItems(zones);
 
     double extentX = 0;
     double extentY = 0;
@@ -709,6 +723,10 @@ class _Playback {
 
   /// Shown above a kiosk campaign (Local API, play on top).
   final bool onTop;
+
+  /// Proof of play reason, from how it fired (on_demand, api, trigger,
+  /// interactivity).
+  final String reason;
   DateTime? deadline;
   int index = 0;
 
@@ -717,6 +735,7 @@ class _Playback {
     required this.campaigns,
     required this.duration,
     this.onTop = false,
+    this.reason = 'interactivity',
   });
 }
 
