@@ -1,3 +1,4 @@
+import '../services/screen_handover.dart';
 import '../utils/restriction_rules.dart';
 import '../utils/ad_frequency.dart';
 import '../services/linux_location.dart';
@@ -1975,6 +1976,8 @@ class MqttViewModel extends ChangeNotifier {
     print("Total media files to download: $_downloadCount");
 
     if (_downloadCount > 0) {
+      // A real download: its progress screen is meant to be seen.
+      if (Platform.isLinux) ScreenHandover.instance.release();
       _state = MqttState.downloading;
       notifyListeners();
     } else {
@@ -2292,6 +2295,8 @@ class MqttViewModel extends ChangeNotifier {
     }
 
     if (_downloadCount > 0) {
+      // A real download: its progress screen is meant to be seen.
+      if (Platform.isLinux) ScreenHandover.instance.release();
       _state = MqttState.downloading;
       notifyListeners();
     } else if (hasPlayableCampaignMedia) {
@@ -3876,6 +3881,11 @@ class MqttViewModel extends ChangeNotifier {
 
       _mqttClientService.publish(topic, jsonEncode(sendLog));
       _msg = jsonObj["action"];
+      // Linux applies a publish in place: hold the picture on screen until
+      // the new content (web pages above all) has loaded, instead of black.
+      if (Platform.isLinux && _state == MqttState.campaignScreen) {
+        await ScreenHandover.instance.hold();
+      }
       _publishGeneration++;
       _campaignModel = normalizeCampaignResponse(
         campaignModelFromJson(jsonEncode(jsonObj)),
